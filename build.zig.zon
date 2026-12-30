@@ -1,7 +1,7 @@
 .{
-    .name = .zinfer,
+    .name = .zblysk,
     .version = "0.4.0",
-    .fingerprint = 0xbe7b226814a70c5e,
+    .fingerprint = 0xc2b22a845174078,
     .minimum_zig_version = "0.17.1",
     .paths = .{ "build.zig", "build.zig.zon", "LICENSE", "src" },
 }

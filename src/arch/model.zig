@@ -12,11 +12,13 @@ const iface = @import("../backend/iface.zig");
 const cpu_backend_mod = @import("../backend/cpu/backend.zig");
 pub const cpu_weights_mod = @import("../backend/cpu/weights.zig");
 const vk_backend = @import("../backend/vulkan/backend.zig");
+const rocm_backend = @import("../backend/rocm/backend.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const CpuBackend = cpu_backend_mod.CpuBackend;
 pub const vulkan_enabled = vk_backend.enabled;
+pub const rocm_enabled = rocm_backend.enabled;
 pub const Pool = cpu_backend_mod.Pool;
 pub const defaultThreads = cpu_backend_mod.defaultThreads;
 
@@ -224,10 +226,91 @@ fn forwardBatchHybrid(
     }
 }
 
+fn forwardBatchRocm(
+    s: *State,
+    tokens: []const u32,
+    n_logits: usize,
+) !void {
+    if (!rocm_backend.enabled) unreachable;
+    const rocm_ws = s.rocm_ws.ptr.?;
+    const rw = s.model.rocm_weights.ptr.?;
+    const m = s.model;
+    const c = &m.cfg;
+    const nt = tokens.len;
+    const pos0 = s.pos;
+
+    CpuBackend.embedTokens(&s.ws, m, tokens);
+    trace.emit(s.trace_filter, null, "embd", pos0, nt, CpuBackend.sliceX(&s.ws, nt, c.dim));
+
+    // Zero-recapture HIP Graph decode fast path for full-GPU single-token generation.
+    if (rw.all_layers_gpu and rw.has_lm_head and nt == 1 and n_logits == 1 and !trace.enabled) {
+        try rocm_ws.forwardAllGpuDecode(c, s.ws.x[0..c.dim], pos0, CpuBackend.logitsMut(&s.ws, 1, c.vocab));
+        return;
+    }
+
+    if (!rw.all_layers_gpu) {
+        CpuBackend.prepareRope(&s.ws, m, pos0, nt);
+        CpuBackend.preparePle(&s.ws, m, tokens);
+    }
+
+    var x_on_gpu = false;
+    for (m.layers, 0..) |*L, il| {
+        if (m.isRocmLayer(il)) {
+            if (!x_on_gpu) {
+                try rocm_ws.uploadX(s.ws.x[0 .. nt * c.dim]);
+                x_on_gpu = true;
+            }
+            try rocm_ws.recordLayer(c, il, nt, pos0, false, false);
+        } else {
+            if (x_on_gpu) {
+                try rocm_ws.downloadX(s.ws.x[0 .. nt * c.dim]);
+                x_on_gpu = false;
+            }
+            CpuBackend.fusedNormForMixer(&s.ws, m, L, nt);
+            trace.emit(s.trace_filter, il, "attn_norm", pos0, nt, CpuBackend.sliceXn(&s.ws, nt, c.dim));
+            const mix_direct = L.post_mix_norm == null;
+            switch (L.mixer) {
+                .attention => |*A| CpuBackend.attentionMixer(&s.ws, m, il, A, nt, pos0, mix_direct, s.trace_filter),
+                .shortconv => |*C| CpuBackend.shortConv(&s.ws, m, C, nt, mix_direct),
+                .mla => |*M| CpuBackend.mlaMixer(&s.ws, m, il, M, nt, pos0, mix_direct, s.trace_filter),
+            }
+            if (L.post_mix_norm) |w| CpuBackend.addPostNorm(&s.ws, m, w, nt);
+            trace.emit(s.trace_filter, il, "attn_out", pos0, nt, CpuBackend.sliceX(&s.ws, nt, c.dim));
+
+            switch (L.ffn) {
+                .dense => |*d| CpuBackend.ffnDense(&s.ws, m, il, L, d, pos0, nt, s.trace_filter),
+                .moe => |*moe| CpuBackend.ffnMoE(&s.ws, m, L, moe, nt),
+            }
+            trace.emit(s.trace_filter, il, "ffn_out", pos0, nt, CpuBackend.sliceX(&s.ws, nt, c.dim));
+
+            CpuBackend.pleLayer(&s.ws, m, il, L, nt);
+            if (L.layer_output_scale) |scale| CpuBackend.scaleResidual(&s.ws, m, scale, nt);
+        }
+    }
+
+    if (n_logits > 0) {
+        std.debug.assert(n_logits <= tokens.len and n_logits <= max_spec + 1);
+        const start = tokens.len - n_logits;
+        if (x_on_gpu and rw.all_layers_gpu and rw.has_lm_head) {
+            try rocm_ws.enqueueLmHead(c, start, n_logits);
+            try rocm_ws.downloadLogits(CpuBackend.logitsMut(&s.ws, n_logits, c.vocab));
+            x_on_gpu = false;
+        } else {
+            if (x_on_gpu) {
+                try rocm_ws.downloadX(s.ws.x[0 .. nt * c.dim]);
+                x_on_gpu = false;
+            }
+            CpuBackend.lmHead(&s.ws, m, start, n_logits, s.disable_prune);
+        }
+        trace.emit(s.trace_filter, null, "logits", pos0 + start, n_logits, CpuBackend.sliceLogits(&s.ws, n_logits, c.vocab));
+    }
+}
+
 pub const State = struct {
     model: *const Model,
     ws: CpuBackend.Workspace,
     vk_ws: vk_backend.OptionalWorkspace = .{},
+    rocm_ws: rocm_backend.OptionalWorkspace = .{},
     ctx: usize,
     bmax: usize,
     /// Tokens currently held in the KV cache.
@@ -241,9 +324,18 @@ pub const State = struct {
         errdefer ws.deinit();
 
         var vk_ws: vk_backend.OptionalWorkspace = .{};
+        errdefer vk_ws.deinit();
         if (vk_backend.enabled) {
             if (model.vk_weights.ptr) |vw| {
                 vk_ws.ptr = try vk_backend.VulkanWorkspace.create(gpa, vw, &model.cfg, model.n_attn_layers, ctx, ws.bmax);
+            }
+        }
+
+        var rocm_ws: rocm_backend.OptionalWorkspace = .{};
+        errdefer rocm_ws.deinit();
+        if (rocm_backend.enabled) {
+            if (model.rocm_weights.ptr) |rw| {
+                rocm_ws.ptr = try rocm_backend.RocmWorkspace.create(gpa, rw, &model.cfg, model.n_attn_layers, ctx, ws.bmax, max_spec + 1);
             }
         }
 
@@ -251,6 +343,7 @@ pub const State = struct {
             .model = model,
             .ws = ws,
             .vk_ws = vk_ws,
+            .rocm_ws = rocm_ws,
             .ctx = ws.ctx,
             .bmax = ws.bmax,
             .pos = 0,
@@ -261,6 +354,7 @@ pub const State = struct {
     }
 
     pub fn deinit(s: *State) void {
+        s.rocm_ws.deinit();
         s.vk_ws.deinit();
         s.ws.deinit();
     }
@@ -307,7 +401,9 @@ pub const State = struct {
     }
 
     fn forwardBatch(s: *State, tokens: []const u32, n_logits: usize) !void {
-        if (s.vk_ws.hasGpu()) {
+        if (s.rocm_ws.hasGpu()) {
+            try forwardBatchRocm(s, tokens, n_logits);
+        } else if (s.vk_ws.hasGpu()) {
             try forwardBatchHybrid(s, tokens, n_logits);
         } else {
             forwardBatchWith(CpuBackend, &s.ws, s.model, tokens, n_logits, s.pos, s.disable_prune, s.trace_filter);

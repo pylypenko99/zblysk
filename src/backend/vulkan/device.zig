@@ -195,9 +195,9 @@ pub const Device = struct {
         errdefer loader.close();
 
         const app_info: vk.ApplicationInfo = .{
-            .pApplicationName = "zinfer",
+            .pApplicationName = "zblysk",
             .applicationVersion = 1,
-            .pEngineName = "zinfer-vk",
+            .pEngineName = "zblysk-vk",
             .engineVersion = 1,
             .apiVersion = vk.API_VERSION_1_1,
         };

@@ -6,32 +6,36 @@ pub const BackendKind = enum {
     cpu,
     ref_scalar,
     vulkan,
+    rocm,
 };
 
 pub const LayerBackend = enum {
     cpu,
     vulkan,
+    rocm,
 };
 
-/// Assigns each layer to `.vulkan` or `.cpu` for hybrid `--gpu-layers` offload.
-/// Enforces the atomic `shared_kv_layers` invariant: if any layer referencing a
-/// given `kv_slot` remains on `.cpu`, all layers sharing that `kv_slot` are
-/// demoted to `.cpu` so GPU and CPU never read/write the same KV slot concurrently.
-pub fn planLayerBackends(
+/// Assigns each layer to `target` (`.vulkan` or `.rocm`) or `.cpu` for hybrid
+/// `--gpu-layers` offload. Enforces the atomic `shared_kv_layers` invariant: if
+/// any layer referencing a given `kv_slot` remains on `.cpu`, all layers sharing
+/// that `kv_slot` are demoted to `.cpu` so GPU and CPU never read/write the same
+/// KV slot concurrently.
+pub fn planLayerBackendsFor(
     gpa: std.mem.Allocator,
     layers: anytype,
     requested_gpu_layers: usize,
+    target: LayerBackend,
     comptime isLayerEligible: anytype,
 ) ![]LayerBackend {
     const plan = try gpa.alloc(LayerBackend, layers.len);
     errdefer gpa.free(plan);
     @memset(plan, .cpu);
 
-    if (requested_gpu_layers == 0 or layers.len == 0) return plan;
+    if (requested_gpu_layers == 0 or layers.len == 0 or target == .cpu) return plan;
 
     const limit = @min(requested_gpu_layers, layers.len);
     for (0..limit) |i| {
-        if (isLayerEligible(&layers[i])) plan[i] = .vulkan;
+        if (isLayerEligible(&layers[i])) plan[i] = target;
     }
 
     var max_slot: usize = 0;
@@ -70,6 +74,16 @@ pub fn planLayerBackends(
     }
 
     return plan;
+}
+
+/// Convenience wrapper assigning eligible layers to `.vulkan`.
+pub fn planLayerBackends(
+    gpa: std.mem.Allocator,
+    layers: anytype,
+    requested_gpu_layers: usize,
+    comptime isLayerEligible: anytype,
+) ![]LayerBackend {
+    return planLayerBackendsFor(gpa, layers, requested_gpu_layers, .vulkan, isLayerEligible);
 }
 
 test "planLayerBackends handles basic, ineligible, and atomic shared_kv_layers demotion" {

@@ -19,7 +19,7 @@ const chat_mod = @import("chat.zig");
 pub const ServerConfig = struct {
     host: []const u8 = "0.0.0.0",
     port: u16 = 8080,
-    model_id: []const u8 = "zinfer",
+    model_id: []const u8 = "zblysk",
     no_think: bool = false,
     timeout_sec: u32 = 30,
 };
@@ -143,7 +143,7 @@ pub fn run(
     const open_b = if (is_ipv6) "[" else "";
     const close_b = if (is_ipv6) "]" else "";
     std.debug.print(
-        \\  zinfer HTTP server listening on http://{s}{s}{s}:{d}
+        \\  zblysk HTTP server listening on http://{s}{s}{s}:{d}
         \\  endpoints:
         \\    POST /v1/chat/completions  (OpenAI-compatible)
         \\    POST /v1/completions       (OpenAI Completions API)
@@ -320,7 +320,7 @@ fn handleConnection(
         defer body_alloc.deinit();
         try body_alloc.writer.writeAll(json_prefix);
         try writeJsonEscaped(&body_alloc.writer, cfg.model_id);
-        try body_alloc.writer.print("\",\"object\":\"model\",\"created\":{d},\"owned_by\":\"zinfer\",\"meta\":{{\"n_ctx\":{d},\"n_ctx_train\":{d}}}}}]}}", .{ created, g.st.ctx, g.st.model.cfg.ctx_train });
+        try body_alloc.writer.print("\",\"object\":\"model\",\"created\":{d},\"owned_by\":\"zblysk\",\"meta\":{{\"n_ctx\":{d},\"n_ctx_train\":{d}}}}}]}}", .{ created, g.st.ctx, g.st.model.cfg.ctx_train });
         try sendJsonOk(&writer.interface, body_alloc.writer.buffered());
         return;
     }
@@ -441,7 +441,7 @@ const SseSink = struct {
     w: *Io.Writer,
     kind: SseKind,
     req_id: u64 = 1,
-    model_id: []const u8 = "zinfer",
+    model_id: []const u8 = "zblysk",
     created: i64 = 1700000000,
     utf8: gen_mod.Utf8StreamBuf = .{},
 
@@ -462,14 +462,14 @@ const SseSink = struct {
                 try s.w.writeAll("\"}\n\n");
             },
             .chat => {
-                try s.w.print("data: {{\"id\":\"chatcmpl-zinfer-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"", .{ s.req_id, s.created });
+                try s.w.print("data: {{\"id\":\"chatcmpl-zblysk-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"", .{ s.req_id, s.created });
                 try writeJsonEscaped(s.w, s.model_id);
                 try s.w.writeAll("\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
                 try writeJsonEscaped(s.w, bytes);
                 try s.w.writeAll("\"},\"finish_reason\":null}]}\n\n");
             },
             .completions => {
-                try s.w.print("data: {{\"id\":\"cmpl-zinfer-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"", .{ s.req_id, s.created });
+                try s.w.print("data: {{\"id\":\"cmpl-zblysk-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"", .{ s.req_id, s.created });
                 try writeJsonEscaped(s.w, s.model_id);
                 try s.w.writeAll("\",\"choices\":[{\"index\":0,\"text\":\"");
                 try writeJsonEscaped(s.w, bytes);
@@ -698,7 +698,7 @@ const PromptInput = union(enum) {
 
 fn writeResponsesStartEvents(w: *Io.Writer, req_id: u64) !void {
     try w.print(
-        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-zinfer-{d}\",\"object\":\"response\",\"status\":\"in_progress\"}}}}\n\n",
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-zblysk-{d}\",\"object\":\"response\",\"status\":\"in_progress\"}}}}\n\n",
         .{req_id},
     );
     try w.writeAll("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n");
@@ -707,7 +707,7 @@ fn writeResponsesStartEvents(w: *Io.Writer, req_id: u64) !void {
 
 fn writeResponsesEndEvent(w: *Io.Writer, req_id: u64, resp_status: []const u8) !void {
     const ev_name = if (std.mem.eql(u8, resp_status, "incomplete")) "response.incomplete" else "response.completed";
-    try w.print("event: {s}\ndata: {{\"type\":\"{s}\",\"response\":{{\"id\":\"resp-zinfer-{d}\",\"status\":\"{s}\"}}}}\n\n", .{ ev_name, ev_name, req_id, resp_status });
+    try w.print("event: {s}\ndata: {{\"type\":\"{s}\",\"response\":{{\"id\":\"resp-zblysk-{d}\",\"status\":\"{s}\"}}}}\n\n", .{ ev_name, ev_name, req_id, resp_status });
 }
 
 fn writeResponsesBody(
@@ -721,7 +721,7 @@ fn writeResponsesBody(
     output_tokens: usize,
 ) !void {
     try w.print(
-        "{{\"id\":\"resp-zinfer-{d}\",\"object\":\"response\",\"created_at\":{d},\"model\":\"",
+        "{{\"id\":\"resp-zblysk-{d}\",\"object\":\"response\",\"created_at\":{d},\"model\":\"",
         .{ req_id, created },
     );
     try writeJsonEscaped(w, model_id);
@@ -778,7 +778,7 @@ fn runEndpoint(
         switch (kind) {
             .responses => try writeResponsesStartEvents(w, req_id),
             .chat => {
-                try w.print("data: {{\"id\":\"chatcmpl-zinfer-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"", .{ req_id, created });
+                try w.print("data: {{\"id\":\"chatcmpl-zblysk-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"", .{ req_id, created });
                 try writeJsonEscaped(w, cfg.model_id);
                 try w.writeAll("\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
             },
@@ -802,13 +802,13 @@ fn runEndpoint(
         switch (kind) {
             .responses => try writeResponsesEndEvent(w, req_id, resp_status),
             .chat => {
-                try w.print("data: {{\"id\":\"chatcmpl-zinfer-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"", .{ req_id, created });
+                try w.print("data: {{\"id\":\"chatcmpl-zblysk-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"", .{ req_id, created });
                 try writeJsonEscaped(w, cfg.model_id);
                 try w.print("\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish_reason});
                 try w.writeAll("data: [DONE]\n\n");
             },
             .completions => {
-                try w.print("data: {{\"id\":\"cmpl-zinfer-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"", .{ req_id, created });
+                try w.print("data: {{\"id\":\"cmpl-zblysk-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"", .{ req_id, created });
                 try writeJsonEscaped(w, cfg.model_id);
                 try w.print("\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish_reason});
                 try w.writeAll("data: [DONE]\n\n");
@@ -847,7 +847,7 @@ fn runEndpoint(
             ),
             .chat => {
                 try resp_alloc.writer.print(
-                    "{{\"id\":\"chatcmpl-zinfer-{d}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"",
+                    "{{\"id\":\"chatcmpl-zblysk-{d}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"",
                     .{ req_id, created },
                 );
                 try writeJsonEscaped(&resp_alloc.writer, cfg.model_id);
@@ -863,7 +863,7 @@ fn runEndpoint(
             },
             .completions => {
                 try resp_alloc.writer.print(
-                    "{{\"id\":\"cmpl-zinfer-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"",
+                    "{{\"id\":\"cmpl-zblysk-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"",
                     .{ req_id, created },
                 );
                 try writeJsonEscaped(&resp_alloc.writer, cfg.model_id);
@@ -1163,7 +1163,7 @@ test "SseSink emits valid JSON SSE chunks across all kinds and intact UTF-8" {
             try std.testing.expect(std.mem.startsWith(u8, out, "data: "));
             var p = try std.json.parseFromSlice(std.json.Value, gpa, out[6..], .{});
             defer p.deinit();
-            try std.testing.expectEqualStrings("cmpl-zinfer-7", p.value.object.get("id").?.string);
+            try std.testing.expectEqualStrings("cmpl-zblysk-7", p.value.object.get("id").?.string);
             try std.testing.expectEqualStrings("hello \"world\"", p.value.object.get("choices").?.array.items[0].object.get("text").?.string);
             try std.testing.expectEqualStrings("m1", p.value.object.get("model").?.string);
         } else {
@@ -1245,7 +1245,7 @@ test "applyRequestOptions, sendHttpError, /v1/responses formatting, and CORS req
         try writeResponsesBody(&bw.writer, 3, 100, "m1", "incomplete", "abc", 4, 5);
         var p = try std.json.parseFromSlice(std.json.Value, gpa, bw.writer.buffered(), .{});
         defer p.deinit();
-        try std.testing.expectEqualStrings("resp-zinfer-3", p.value.object.get("id").?.string);
+        try std.testing.expectEqualStrings("resp-zblysk-3", p.value.object.get("id").?.string);
         try std.testing.expectEqualStrings("incomplete", p.value.object.get("status").?.string);
         try std.testing.expectEqualStrings("abc", p.value.object.get("output_text").?.string);
         try std.testing.expectEqualStrings("output_text", p.value.object.get("output").?.array.items[0].object.get("content").?.array.items[0].object.get("type").?.string);

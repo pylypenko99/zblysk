@@ -1,13 +1,13 @@
 <div align="center">
 
-# ⚡ zinfer
+# ⚡ zblysk
 
 **Ultra-fast CPU LLM inference engine written in pure Zig from scratch.**  
 *Zero external dependencies · No libc · Direct Linux syscalls · 20–50% faster than llama.cpp*
 
 [![Zig](https://img.shields.io/badge/Zig-0.17.1-orange?logo=zig&logoColor=white)](https://ziglang.org/)
-[![CI](https://github.com/pylypenko99/zinfer/actions/workflows/ci.yml/badge.svg)](https://github.com/pylypenko99/zinfer/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/pylypenko99/zinfer?logo=github&color=blue)](https://github.com/pylypenko99/zinfer/releases/latest)
+[![CI](https://github.com/pylypenko99/zblysk/actions/workflows/ci.yml/badge.svg)](https://github.com/pylypenko99/zblysk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pylypenko99/zblysk?logo=github&color=blue)](https://github.com/pylypenko99/zblysk/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#architecture--codebase)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.1%20(optional)-red?logo=vulkan&logoColor=white)](#quickstart)
@@ -20,9 +20,9 @@
 
 ---
 
-## 📌 What is zinfer?
+## 📌 What is zblysk?
 
-**zinfer** is a modern, minimalist, and deeply optimized Large Language Model (LLM) CPU inference engine for multi-core processors (x86-64 with AVX2 / AVX-512, portable fallback).
+**zblysk** is a modern, minimalist, and deeply optimized Large Language Model (LLM) CPU inference engine for multi-core processors (x86-64 with AVX2 / AVX-512, portable fallback).
 
 Built without any dynamic or static runtime dependencies (`link_libc = false`), it interacts directly with the Linux kernel via raw syscalls and `mmap`, reads **GGUF** model weights, and consistently outperforms `llama.cpp` by **20–50%** in token generation speed through hardware-conscious algorithmic design and statistical physics methods.
 
@@ -91,8 +91,8 @@ Requires [Zig](https://ziglang.org/download/) **0.17.1**.
 
 ```sh
 # Clone repository
-git clone https://github.com/pylypenko99/zinfer.git
-cd zinfer
+git clone https://github.com/pylypenko99/zblysk.git
+cd zblysk
 
 # Build optimized CPU binary (zero-libc, auto-detects AVX2 / AVX-512 / FMA)
 zig build -Doptimize=fast
@@ -111,7 +111,7 @@ zig build test
 zig build test -Dvulkan=true
 ```
 
-The resulting binary will be placed at `zig-out/bin/zinfer`.
+The resulting binary will be placed at `zig-out/bin/zblysk`.
 
 ---
 
@@ -119,32 +119,32 @@ The resulting binary will be placed at `zig-out/bin/zinfer`.
 
 ### 1. Basic Generation
 ```sh
-./zig-out/bin/zinfer -m models/Llama-3.2-1B-Instruct.gguf -p "Explain quantum computing in simple terms:" -n 128 --temp 0.7
+./zig-out/bin/zblysk -m models/Llama-3.2-1B-Instruct.gguf -p "Explain quantum computing in simple terms:" -n 128 --temp 0.7
 ```
 
 ### 2. Interactive Chat
 ```sh
-./zig-out/bin/zinfer -m models/gemma-4-E2B-it.Q4_K_M.gguf --chat -s "You are an expert Zig systems programmer."
+./zig-out/bin/zblysk -m models/gemma-4-E2B-it.Q4_K_M.gguf --chat -s "You are an expert Zig systems programmer."
 ```
 
 ### 3. Tree-based Speculative Decoding
 Accelerates code and structured syntax generation up to 3.4× by mining context patterns:
 ```sh
-./zig-out/bin/zinfer -m models/LFM-3-Coder-1.7B.Q4_K_M.gguf -p "fn quicksort(comptime T: type" --draft 5
+./zig-out/bin/zblysk -m models/LFM-3-Coder-1.7B.Q4_K_M.gguf -p "fn quicksort(comptime T: type" --draft 5
 ```
 
 ### 4. KV Cache Quantization (Up to 4.57× RAM savings)
 ```sh
 # Hybrid 2-bit K / 4-bit V cache (optimal fidelity and memory reduction)
-./zig-out/bin/zinfer -m models/gemma-4-E2B-it.Q4_K_M.gguf --cache q2_k -p "Hello world"
+./zig-out/bin/zblysk -m models/gemma-4-E2B-it.Q4_K_M.gguf --cache q2_k -p "Hello world"
 
 # 4-bit symmetric cache
-./zig-out/bin/zinfer -m models/Llama-3.2-1B.gguf --cache q4_0 -p "Hello world"
+./zig-out/bin/zblysk -m models/Llama-3.2-1B.gguf --cache q4_0 -p "Hello world"
 ```
 
 ### 5. Local OpenAI-Compatible Server
 ```sh
-./zig-out/bin/zinfer -m models/Qwen3-0.6B-Q8_0.gguf --server --port 8080
+./zig-out/bin/zblysk -m models/Qwen3-0.6B-Q8_0.gguf --server --port 8080
 ```
 Test via `curl`:
 ```sh
@@ -160,7 +160,7 @@ curl http://localhost:8080/v1/chat/completions \
 ### 6. Hybrid Vulkan GPU Offload (`-ngl` / `--gpu-layers`)
 When built with `-Dvulkan=true`, supported transformer layers can be offloaded to a Vulkan 1.1 GPU while unsupported layers automatically remain on CPU:
 ```sh
-./zig-out/bin/zinfer -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf -p "The capital of France is" -n 64 --gpu-layers 30
+./zig-out/bin/zblysk -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf -p "The capital of France is" -n 64 --gpu-layers 30
 ```
 
 ---
@@ -170,7 +170,7 @@ When built with `-Dvulkan=true`, supported transformer layers can be offloaded t
 ### Direct Comparison Against `ik_llama.cpp` on Intel Core i7-8550U
 (4 cores / 8 threads, DDR4 ~28 GB/s peak, AVX2 + FMA, `-t 4`, CPU-only mode `-ngl 0`):
 
-| Model & Quantization | zinfer pp256 (tok/s) | ik_llama.cpp pp256 | zinfer tg64 (tok/s) | ik_llama.cpp tg64 | zinfer Advantage (tg64) |
+| Model & Quantization | zblysk pp256 (tok/s) | ik_llama.cpp pp256 | zblysk tg64 (tok/s) | ik_llama.cpp tg64 | zblysk Advantage (tg64) |
 |:---|:---:|:---:|:---:|:---:|:---:|
 | **Llama-3.2-1B Q4_K_M** (1.5B) | **199.8** | 161.1 | **38.3** | 27.4 | **+39.6%** 🚀 |
 | **Qwen3-0.6B Q8_0** (752M) | **266.5** | 259.7 | **46.7** | 31.9 | **+46.2%** 🚀 |
@@ -179,7 +179,7 @@ When built with `-Dvulkan=true`, supported transformer layers can be offloaded t
 
 ### Architectural Advantages Over C/C++ Engines (`ik_llama.cpp` / `llama.cpp`)
 
-| Feature | `ik_llama.cpp` (`llama-cli`) | `zinfer` | zinfer Advantage |
+| Feature | `ik_llama.cpp` (`llama-cli`) | `zblysk` | zblysk Advantage |
 |:---|:---:|:---:|:---|
 | **Binary Size** | 35 MB | **12 MB** | **~3× smaller footprint** |
 | **Dynamic Dependencies (`ldd`)** | `glibc`, `libstdc++`, `libgomp`, `libm`, `libgcc_s` | **0 (`not a dynamic executable`)** | **100% standalone zero-libc** |
@@ -190,13 +190,13 @@ When built with `-Dvulkan=true`, supported transformer layers can be offloaded t
 ### AMD Ryzen 7 9700X (8C/16T, Zen 5, DDR5, AVX2/AVX-512)
 Measured directly against `llama.cpp` (AVX-512 VNNI):
 
-| Model | zinfer pp256 | llama.cpp pp256 | zinfer tg64 | llama.cpp tg64 | zinfer Advantage |
+| Model | zblysk pp256 | llama.cpp pp256 | zblysk tg64 | llama.cpp tg64 | zblysk Advantage |
 |:---|:---:|:---:|:---:|:---:|:---:|
 | **Llama-3.2-1B Q4_K_M** | **941.0** | 708.0 | **77.9** | 59.7 | **+30.5%** |
 | **LFM3-1.7B Q4_K_M** | **610.0** | 465.0 | **53.8** | 44.1 | **+22.0%** |
 
 > [!NOTE]
-> Token generation speed (autoregressive decode, $M=1$) is strictly memory bandwidth-bound on DDR4/DDR5. zinfer achieves **~88–92%** of theoretical peak memory subsystem bandwidth thanks to x8-weight interleaving and direct SIMD instructions without C++ runtime overhead.
+> Token generation speed (autoregressive decode, $M=1$) is strictly memory bandwidth-bound on DDR4/DDR5. zblysk achieves **~88–92%** of theoretical peak memory subsystem bandwidth thanks to x8-weight interleaving and direct SIMD instructions without C++ runtime overhead.
 
 ---
 

@@ -1,13 +1,13 @@
 <div align="center">
 
-# ⚡ zinfer
+# ⚡ zblysk
 
 **Надшвидкий інференс LLM на CPU, написаний на чистому Zig з нуля.**  
 *Zero dependencies · No libc · Прямі системні виклики · 20–50% швидше за llama.cpp*
 
 [![Zig](https://img.shields.io/badge/Zig-0.17.1-orange?logo=zig&logoColor=white)](https://ziglang.org/)
-[![CI](https://github.com/pylypenko99/zinfer/actions/workflows/ci.yml/badge.svg)](https://github.com/pylypenko99/zinfer/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/pylypenko99/zinfer?logo=github&color=blue)](https://github.com/pylypenko99/zinfer/releases/latest)
+[![CI](https://github.com/pylypenko99/zblysk/actions/workflows/ci.yml/badge.svg)](https://github.com/pylypenko99/zblysk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pylypenko99/zblysk?logo=github&color=blue)](https://github.com/pylypenko99/zblysk/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#архітектура-та-структура-кодової-бази)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.1%20(optional)-red?logo=vulkan&logoColor=white)](#швидкий-старт)
@@ -20,9 +20,9 @@
 
 ---
 
-## 📌 Що таке zinfer?
+## 📌 Що таке zblysk?
 
-**zinfer** — це сучасний, мінімалістичний та екстремально оптимізований рушій інференсу великих мовних моделей (LLM) для сучасних багатоядерних процесорів (x86-64 з AVX2/AVX-512, портабельний fallback).
+**zblysk** — це сучасний, мінімалістичний та екстремально оптимізований рушій інференсу великих мовних моделей (LLM) для сучасних багатоядерних процесорів (x86-64 з AVX2/AVX-512, портабельний fallback).
 
 Рушій скомпільований без жодної динамічної чи статичної бібліотеки (`link_libc = false`), напряму взаємодіє з ядром Linux через syscalls та пам'ять `mmap`, підтримує формат ваг **GGUF** та демонструє стабільну перевагу над `llama.cpp` на **20–50%** за швидкістю генерації токенів завдяки глибоким математичним та апаратним оптимізаціям.
 
@@ -91,8 +91,8 @@
 
 ```sh
 # Клонування репозиторію
-git clone https://github.com/pylypenko99/zinfer.git
-cd zinfer
+git clone https://github.com/pylypenko99/zblysk.git
+cd zblysk
 
 # Збірка максимальної швидкодії CPU (zero-libc, автовизначення AVX2 / AVX-512 / FMA)
 zig build -Doptimize=fast
@@ -111,7 +111,7 @@ zig build test
 zig build test -Dvulkan=true
 ```
 
-Бінарний файл буде створено в `zig-out/bin/zinfer`.
+Бінарний файл буде створено в `zig-out/bin/zblysk`.
 
 ---
 
@@ -119,32 +119,32 @@ zig build test -Dvulkan=true
 
 ### 1. Текстова генерація
 ```sh
-./zig-out/bin/zinfer -m models/Llama-3.2-1B-Instruct.gguf -p "Explain quantum computing in simple terms:" -n 128 --temp 0.7
+./zig-out/bin/zblysk -m models/Llama-3.2-1B-Instruct.gguf -p "Explain quantum computing in simple terms:" -n 128 --temp 0.7
 ```
 
 ### 2. Інтерактивний чат
 ```sh
-./zig-out/bin/zinfer -m models/gemma-4-E2B-it.Q4_K_M.gguf --chat -s "Ти досвідчений системний програміст на Zig."
+./zig-out/bin/zblysk -m models/gemma-4-E2B-it.Q4_K_M.gguf --chat -s "Ти досвідчений системний програміст на Zig."
 ```
 
 ### 3. Спекулятивне декодування (Tree of Hypotheses)
 Прискорює генерацію коду та структурованого тексту до 3.4× разів за рахунок контекстного пошуку n-грам:
 ```sh
-./zig-out/bin/zinfer -m models/LFM-3-Coder-1.7B.Q4_K_M.gguf -p "fn quicksort(comptime T: type" --draft 5
+./zig-out/bin/zblysk -m models/LFM-3-Coder-1.7B.Q4_K_M.gguf -p "fn quicksort(comptime T: type" --draft 5
 ```
 
 ### 4. Квантизація KV-кешу (до 4.57× менше RAM)
 ```sh
 # Гібридний 2-бітний K + 4-бітний V кеш (найвища ефективність пам'яті без втрати якості)
-./zig-out/bin/zinfer -m models/gemma-4-E2B-it.Q4_K_M.gguf --cache q2_k -p "Hello world"
+./zig-out/bin/zblysk -m models/gemma-4-E2B-it.Q4_K_M.gguf --cache q2_k -p "Hello world"
 
 # 4-бітний симетричний кеш
-./zig-out/bin/zinfer -m models/Llama-3.2-1B.gguf --cache q4_0 -p "Hello world"
+./zig-out/bin/zblysk -m models/Llama-3.2-1B.gguf --cache q4_0 -p "Hello world"
 ```
 
 ### 5. Локальний OpenAI-сумісний сервер
 ```sh
-./zig-out/bin/zinfer -m models/Qwen3-0.6B-Q8_0.gguf --server --port 8080
+./zig-out/bin/zblysk -m models/Qwen3-0.6B-Q8_0.gguf --server --port 8080
 ```
 Тестування через `curl`:
 ```sh
@@ -160,7 +160,14 @@ curl http://localhost:8080/v1/chat/completions \
 ### 6. Гібридний GPU-оффлоад через Vulkan (`-ngl` / `--gpu-layers`)
 За збірки з `-Dvulkan=true` можна виносити вказану кількість шарів на GPU Vulkan 1.1 (підтримувані шари йдуть на GPU, решта автоматично виконується на CPU):
 ```sh
-./zig-out/bin/zinfer -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf -p "The capital of France is" -n 64 --gpu-layers 30
+./zig-out/bin/zblysk -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf -p "The capital of France is" -n 64 --gpu-layers 30
+```
+
+### 7. Pure-Zig AMD ROCm / RDNA2 (`gfx1030`) GPU-бекенд (`-Drocm=true`)
+Опціональний pure-Zig AMDGPU HSACO-бекенд компілює Wave32 кернели без залежності від ROCm SDK (`amdgcn-amdhsa-none`, типово `-Damdgpu-arch=gfx1030`) та динамічно завантажує `amdhip64_7.dll` / `amdhip64_6.dll` (Windows, zero-libc) або `libamdhip64.so` (Linux). Підтримуються `v_dot2_f32_f16` (`fdot2`), Wave32 DP4A (`mmvq` + 64×64 `mmq`), узагальнений Flash-Prefill (`hd=64/128/256`), Split-KV decode, fused GeGLU/SwiGLU + Q8_1, sandwich norms (Gemma 3/4) та zero-recapture HIP Graphs:
+```sh
+zig build -Drocm=true -Damdgpu-arch=gfx1030
+./zig-out/bin/zblysk -m model.gguf --backend rocm -p "Привіт!" -n 64
 ```
 
 ---
@@ -170,7 +177,7 @@ curl http://localhost:8080/v1/chat/completions \
 ### Пряме порівняння з `ik_llama.cpp` на Intel Core i7-8550U
 (4 ядра / 8 потоків, DDR4 ~28 GB/s peak, AVX2 + FMA, `-t 4`, режим CPU `-ngl 0`):
 
-| Модель та квантування | zinfer pp256 (ток/с) | ik_llama.cpp pp256 | zinfer tg64 (ток/с) | ik_llama.cpp tg64 | Перевага zinfer (tg64) |
+| Модель та квантування | zblysk pp256 (ток/с) | ik_llama.cpp pp256 | zblysk tg64 (ток/с) | ik_llama.cpp tg64 | Перевага zblysk (tg64) |
 |:---|:---:|:---:|:---:|:---:|:---:|
 | **Llama-3.2-1B Q4_K_M** (1.5B) | **199.8** | 161.1 | **38.3** | 27.4 | **+39.6%** 🚀 |
 | **Qwen3-0.6B Q8_0** (752M) | **266.5** | 259.7 | **46.7** | 31.9 | **+46.2%** 🚀 |
@@ -179,7 +186,7 @@ curl http://localhost:8080/v1/chat/completions \
 
 ### Системні переваги над C/C++ рушіями (`ik_llama.cpp` / `llama.cpp`)
 
-| Характеристика | `ik_llama.cpp` (`llama-cli`) | `zinfer` | Перевага zinfer |
+| Характеристика | `ik_llama.cpp` (`llama-cli`) | `zblysk` | Перевага zblysk |
 |:---|:---:|:---:|:---|
 | **Розмір бінарного файлу** | 35 МБ | **12 МБ** | **У ~3 рази компактніший** |
 | **Динамічні залежності (`ldd`)** | `glibc`, `libstdc++`, `libgomp`, `libm`, `libgcc_s` | **0 (`not a dynamic executable`)** | **100% автономний zero-libc** |
@@ -190,13 +197,13 @@ curl http://localhost:8080/v1/chat/completions \
 ### AMD Ryzen 7 9700X (8C/16T, Zen 5, DDR5, AVX2/AVX-512)
 Порівняння з `llama.cpp` (AVX-512 VNNI):
 
-| Модель | zinfer pp256 | llama.cpp pp256 | zinfer tg64 | llama.cpp tg64 | Перевага zinfer |
+| Модель | zblysk pp256 | llama.cpp pp256 | zblysk tg64 | llama.cpp tg64 | Перевага zblysk |
 |:---|:---:|:---:|:---:|:---:|:---:|
 | **Llama-3.2-1B Q4_K_M** | **941.0** | 708.0 | **77.9** | 59.7 | **+30.5%** |
 | **LFM3-1.7B Q4_K_M** | **610.0** | 465.0 | **53.8** | 44.1 | **+22.0%** |
 
 > [!NOTE]
-> Швидкість генерації токенів (autoregressive decode, $M=1$) майже повністю впирається у фізичну пропускну здатність шини пам'яті DDR4/DDR5. zinfer вичитує ваги з ефективністю **~88–92%** від теоретичного піку підсистеми пам'яті завдяки x8-інтерлівінгу ваг та прямим асемблерним інструкціям без накладних витрат C++ рантайму.
+> Швидкість генерації токенів (autoregressive decode, $M=1$) майже повністю впирається у фізичну пропускну здатність шини пам'яті DDR4/DDR5. zblysk вичитує ваги з ефективністю **~88–92%** від теоретичного піку підсистеми пам'яті завдяки x8-інтерлівінгу ваг та прямим асемблерним інструкціям без накладних витрат C++ рантайму.
 
 ---
 

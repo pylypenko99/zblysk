@@ -1,4 +1,4 @@
-//! Zero-allocation JSON Schema and Grammar-Constrained Logit Masking for zinfer.
+//! Zero-allocation JSON Schema and Grammar-Constrained Logit Masking for zblysk.
 //! Enforces RFC 8259-compliant JSON syntax (objects, arrays, strings, numbers, booleans, null)
 //! directly during token sampling by setting logits of invalid tokens to -infinity.
 
@@ -778,7 +778,7 @@ pub const JsonValidator = struct {
 
 test "JsonValidator valid and invalid sequences" {
     var jv = JsonValidator.initObjectOnly();
-    try std.testing.expect(jv.consume("{\n  \"name\": \"zinfer\",\n  \"fast\": true,\n  \"version\": 2\n}"));
+    try std.testing.expect(jv.consume("{\n  \"name\": \"zblysk\",\n  \"fast\": true,\n  \"version\": 2\n}"));
     try std.testing.expect(jv.isFinished());
 
     // Invalid starting with number for object only

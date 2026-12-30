@@ -29,13 +29,13 @@ jobs:
       - name: Check formatting
         run: zig fmt --check src build.zig
 
-      - name: Build zinfer (fast, native)
+      - name: Build zblysk (fast, native)
         run: zig build -Doptimize=fast -Dstrip=true
 
-      - name: Build zinfer (fast, baseline)
+      - name: Build zblysk (fast, baseline)
         run: zig build -Doptimize=fast -Dcpu=baseline -Dstrip=true
 
-      - name: Build zinfer (fast, AVX-512)
+      - name: Build zblysk (fast, AVX-512)
         run: zig build -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
 
       - name: Cross-compile for Windows (x86_64-windows AVX2 & AVX-512)
@@ -43,7 +43,7 @@ jobs:
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dstrip=true
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
 
-      - name: Build zinfer (fast, Vulkan Linux)
+      - name: Build zblysk (fast, Vulkan Linux)
         run: zig build -Doptimize=fast -Dvulkan=true -Dstrip=true
 
       - name: Cross-compile for Windows (x86_64-windows AVX2 Vulkan)

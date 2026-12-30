@@ -15,9 +15,9 @@ const eval_mod = @import("eval.zig");
 const Timer = gen_mod.Timer;
 
 const usage =
-    \\usage: zinfer -m MODEL.gguf [options]
-    \\       zinfer quantize <in.gguf> <out.gguf> <type> [--imatrix PATH] [--fwht] [--no-pmm] [-t N] [-v]
-    \\       zinfer imatrix -m MODEL.gguf -f TEXT_PATH -o OUT.zimx [-c CTX] [--chunks N] [-t N] [--no-pin] [-v]
+    \\usage: zblysk -m MODEL.gguf [options]
+    \\       zblysk quantize <in.gguf> <out.gguf> <type> [--imatrix PATH] [--fwht] [--no-pmm] [-t N] [-v]
+    \\       zblysk imatrix -m MODEL.gguf -f TEXT_PATH -o OUT.zimx [-c CTX] [--chunks N] [-t N] [--no-pin] [-v]
     \\
     \\  -p, --prompt TEXT     prompt text (special tokens like <|eot_id|> are parsed)
     \\  -f, --file PATH       read prompt from file (use '-' for stdin)
@@ -64,7 +64,9 @@ const usage =
     \\  --json-any            enforce any valid JSON value output (object, array, primitive)
     \\  --no-prune            keep full lm_head matmul (for A/B comparison)
     \\  --no-repack           keep GGUF row layout (per-row kernels; for A/B comparison)
-    \\  -ngl, --gpu-layers N  offload up to N transformer layers to Vulkan GPU (requires -Dvulkan=true)
+    \\  --backend NAME        compute backend: auto|rocm|hip|vulkan|cpu (default: cpu for dense)
+    \\  --hip-dll PATH        explicit path to amdhip64 DLL/SO for ROCm backend
+    \\  -ngl, --gpu-layers N  offload up to N transformer layers to GPU (-Drocm=true or -Dvulkan=true)
     \\  --cache f16|q8_0|q4_0|q2_0|q2_k K/V cache format; q4_0 (3.6x),
     \\                        q2_k (4.6x hybrid 2b K / 4b V), q2_0 (6.4x)
     \\  --bench PP,TG         benchmark prompt processing of PP tokens and generation of TG tokens
@@ -120,6 +122,7 @@ const Args = struct {
     batch: usize = 512,
     sampling: SamplingArgs = .{},
     load: model_mod.LoadOptions = .{},
+    gpu_layers_set: bool = false,
     cache_type: model_mod.CacheType = .f16,
     bench: ?[2]usize = null,
     perplexity: bool = false,
@@ -143,6 +146,12 @@ const ArgReader = struct {
     }
 
     fn str(r: *ArgReader) []const u8 {
+        r.i += 1;
+        if (r.i >= r.argv.len) fail("missing value for {s}", .{r.argv[r.i - 1]});
+        return r.argv[r.i];
+    }
+
+    fn strZ(r: *ArgReader) [:0]const u8 {
         r.i += 1;
         if (r.i >= r.argv.len) fail("missing value for {s}", .{r.argv[r.i - 1]});
         return r.argv[r.i];
@@ -271,12 +280,28 @@ fn parseArgs(argv: []const [:0]const u8) Args {
             a.load.prune_vocab = false;
         } else if (r.is(&.{"--no-repack"})) {
             a.load.repack = false;
+        } else if (r.is(&.{"--backend"})) {
+            const v = r.str();
+            if (std.mem.eql(u8, v, "auto")) {
+                a.load.gpu_backend = .auto;
+            } else if (std.mem.eql(u8, v, "rocm") or std.mem.eql(u8, v, "hip")) {
+                if (!model_mod.rocm_enabled) fail("--backend rocm requires building with -Drocm=true", .{});
+                a.load.gpu_backend = .rocm;
+            } else if (std.mem.eql(u8, v, "vulkan")) {
+                if (!model_mod.vulkan_enabled) fail("--backend vulkan requires building with -Dvulkan=true", .{});
+                a.load.gpu_backend = .vulkan;
+            } else if (std.mem.eql(u8, v, "cpu")) {
+                a.load.gpu_backend = .cpu;
+            } else fail("--backend expects auto, rocm, hip, vulkan, or cpu, got '{s}'", .{v});
+        } else if (r.is(&.{"--hip-dll"})) {
+            a.load.hip_dll = r.strZ();
         } else if (r.is(&.{ "-ngl", "--gpu-layers" })) {
             const ngl = r.uint();
-            if (ngl > 0 and !model_mod.vulkan_enabled) {
-                fail("--gpu-layers requires building with -Dvulkan=true", .{});
+            if (ngl > 0 and !model_mod.rocm_enabled and !model_mod.vulkan_enabled) {
+                fail("--gpu-layers requires building with -Drocm=true or -Dvulkan=true", .{});
             }
             a.load.gpu_layers = ngl;
+            a.gpu_layers_set = true;
         } else if (r.is(&.{"--cache"})) {
             const v = r.str();
             if (std.mem.eql(u8, v, "q8_0") or std.mem.eql(u8, v, "q8")) {
@@ -316,6 +341,11 @@ fn parseArgs(argv: []const [:0]const u8) Args {
             std.debug.print("{s}", .{usage});
             std.process.exit(0);
         } else fail("unknown option {s}\n\n{s}", .{ argv[r.i], usage });
+    }
+    if (a.load.gpu_backend == .cpu) {
+        a.load.gpu_layers = 0;
+    } else if ((a.load.gpu_backend == .rocm or a.load.gpu_backend == .vulkan) and !a.gpu_layers_set) {
+        a.load.gpu_layers = model_mod.max_layers;
     }
     if (a.model == null) fail("{s}", .{usage});
     return a;
@@ -445,7 +475,7 @@ fn readChatLinePosix(in_buf: []u8) error{ StreamTooLong, Interrupted, ReadFailed
 
 fn runQuantizeSubcmd(gpa: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !void {
     const q_usage =
-        \\usage: zinfer quantize <in.gguf> <out.gguf> <type> [options]
+        \\usage: zblysk quantize <in.gguf> <out.gguf> <type> [options]
         \\  types: f32, f16, q8_0, q6_k, q4_k_m, q4_k_s, q4_k, q4_0, q3_k_m, q3_k, q2_k
         \\  --imatrix PATH   apply importance matrix (.zimx) weighted least-squares
         \\  --fwht           apply offline QuaRot Hadamard rotation + RMSNorm folding
@@ -531,7 +561,7 @@ fn runQuantizeSubcmd(gpa: std.mem.Allocator, io: std.Io, argv: []const [:0]const
 
 fn runImatrixSubcmd(gpa: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !void {
     const im_usage =
-        \\usage: zinfer imatrix -m MODEL.gguf -f TEXT_PATH -o OUT.zimx [-c CTX] [--chunks N] [-t N] [--no-pin] [-v]
+        \\usage: zblysk imatrix -m MODEL.gguf -f TEXT_PATH -o OUT.zimx [-c CTX] [--chunks N] [-t N] [--no-pin] [-v]
         \\
     ;
     var model_path: ?[]const u8 = null;
@@ -685,7 +715,22 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print(" | moe={d}x{d} (top-{d})", .{ c.n_experts, c.expert_feed_forward_length, c.n_experts_used });
         }
         if (model.gpuLayerCount() > 0) {
-            std.debug.print(" | vulkan: {d}/{d} layers ({s})", .{ model.gpuLayerCount(), c.n_layers, model.gpuDeviceName() });
+            if (model.rocmProps()) |rp| {
+                std.debug.print(" | rocm: {d}/{d} layers ({s}, {s}, {d} WGP/{d} CU, wave{d}, {d} MHz, L2 {d} MB, graphs={s})", .{
+                    model.gpuLayerCount(),
+                    c.n_layers,
+                    model.gpuDeviceName(),
+                    rp.gcnArch(),
+                    rp.mp_count,
+                    rp.mp_count * 2,
+                    rp.warp_size,
+                    rp.clock_mhz,
+                    rp.l2_kb / 1024,
+                    if (rp.has_graphs) "on" else "off",
+                });
+            } else {
+                std.debug.print(" | {s}: {d}/{d} layers ({s})", .{ model.gpuBackendName(), model.gpuLayerCount(), c.n_layers, model.gpuDeviceName() });
+            }
         }
         std.debug.print("\n", .{});
         std.debug.print("sampling: temp={d} top_k={d} top_p={d} min_p={d} repeat_penalty={d}", .{ sp.temp, sp.top_k, sp.top_p, sp.min_p, sp.repeat_penalty });
@@ -790,7 +835,7 @@ pub fn main(init: std.process.Init) !void {
 
         std.debug.print(
             \\
-            \\  \x1b[1;36mzinfer interactive chat\x1b[0m
+            \\  \x1b[1;36mzblysk interactive chat\x1b[0m
             \\  template: \x1b[33m{s}\x1b[0m | cache: \x1b[35m{s}\x1b[0m | threads: {d} | limit: {s}
             \\  Type \x1b[32m/help\x1b[0m for commands, Ctrl+C to stop generation, \x1b[31m/quit\x1b[0m or Ctrl-D to exit.
             \\

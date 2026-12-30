@@ -236,10 +236,10 @@ pub fn quantizeModel(gpa: Allocator, io: std.Io, opts: Options) !Stats {
     const overrides = [_]gguf_writer.KvOverride{
         .{ .key = "general.file_type", .val = .{ .u32 = opts.preset.fileType() } },
         .{ .key = "general.quantization_version", .val = .{ .u32 = 2 } },
-        .{ .key = "zinfer.quantizer", .val = .{ .string = "pmm-fwht" } },
-        .{ .key = "zinfer.quantizer.pmm", .val = .{ .boolean = opts.use_pmm } },
-        .{ .key = "zinfer.quantizer.fwht", .val = .{ .boolean = fwht_applied } },
-        .{ .key = "zinfer.quantizer.imatrix", .val = .{ .boolean = imatrix_opt != null } },
+        .{ .key = "zblysk.quantizer", .val = .{ .string = "pmm-fwht" } },
+        .{ .key = "zblysk.quantizer.pmm", .val = .{ .boolean = opts.use_pmm } },
+        .{ .key = "zblysk.quantizer.fwht", .val = .{ .boolean = fwht_applied } },
+        .{ .key = "zblysk.quantizer.imatrix", .val = .{ .boolean = imatrix_opt != null } },
     };
 
     const out_file = try std.Io.Dir.cwd().createFile(io, opts.out_path, .{});

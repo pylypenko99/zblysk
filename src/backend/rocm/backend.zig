@@ -1,0 +1,985 @@
+//! Pure-Zig AMD ROCm/HIP compute backend (`RocmWeights`, `RocmWorkspace`).
+//!
+//! When built with `-Drocm=false` (default), compiles to zero-cost stubs with zero
+//! `libc` or HSACO binary overhead. When built with `-Drocm=true`, embeds Wave32
+//! AMDGPU kernels (`-Damdgpu-arch=gfx1030`) with zero compile-time ROCm SDK dependency.
+
+const std = @import("std");
+const build_options = @import("build_options");
+const config_mod = @import("../../core/config.zig");
+const gguf = @import("../../core/gguf.zig");
+const trace = @import("../../core/trace.zig");
+const plan_mod = @import("../plan.zig");
+
+pub const enabled: bool = build_options.rocm;
+
+const device_mod = if (enabled) @import("device.zig") else struct {};
+pub const Device = if (enabled) device_mod.Device else void;
+pub const GpuProps = if (enabled) device_mod.GpuProps else struct {};
+
+pub const OptionalWeights = if (enabled) struct {
+    ptr: ?*RocmWeights = null,
+
+    pub fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
+        if (self.ptr) |p| {
+            p.destroy(gpa);
+            self.ptr = null;
+        }
+    }
+
+    pub inline fn gpuLayerCount(self: *const @This()) usize {
+        return if (self.ptr) |p| p.n_gpu_layers else 0;
+    }
+
+    pub inline fn isGpuLayer(self: *const @This(), il: usize) bool {
+        return if (self.ptr) |p| p.layer_backends[il] == .rocm else false;
+    }
+
+    pub inline fn deviceName(self: *const @This()) []const u8 {
+        return if (self.ptr) |p| p.dev.name() else "";
+    }
+
+    pub inline fn props(self: *const @This()) ?*const GpuProps {
+        return if (self.ptr) |p| &p.dev.props else null;
+    }
+
+    pub inline fn hasLmHead(self: *const @This()) bool {
+        return if (self.ptr) |p| p.has_lm_head else false;
+    }
+} else struct {
+    pub fn deinit(_: *@This(), _: std.mem.Allocator) void {}
+    pub inline fn gpuLayerCount(_: *const @This()) usize {
+        return 0;
+    }
+    pub inline fn isGpuLayer(_: *const @This(), _: usize) bool {
+        return false;
+    }
+    pub inline fn deviceName(_: *const @This()) []const u8 {
+        return "";
+    }
+    pub inline fn props(_: *const @This()) ?*const GpuProps {
+        return null;
+    }
+    pub inline fn hasLmHead(_: *const @This()) bool {
+        return false;
+    }
+};
+
+pub const OptionalWorkspace = if (enabled) struct {
+    ptr: ?*RocmWorkspace = null,
+
+    pub fn deinit(self: *@This()) void {
+        if (self.ptr) |p| {
+            p.destroy();
+            self.ptr = null;
+        }
+    }
+
+    pub inline fn hasGpu(self: *const @This()) bool {
+        return self.ptr != null;
+    }
+} else struct {
+    pub fn deinit(_: *@This()) void {}
+    pub inline fn hasGpu(_: *const @This()) bool {
+        return false;
+    }
+};
+
+pub fn supportsLayer(L: anytype) bool {
+    if (!enabled) return false;
+    if (L.inp_gate != null or L.proj != null or L.layer_output_scale != null) return false;
+    switch (L.mixer) {
+        .attention => |*A| {
+            if (A.gate != null) return false;
+            if (A.head_dim == 0 or A.head_dim > 512 or A.head_dim % 2 != 0) return false;
+            if (!device_mod.supportsQuant(A.wq.typ) or !device_mod.supportsCols(A.wq.typ, A.wq.cols)) return false;
+            if (!device_mod.supportsQuant(A.wo.typ) or !device_mod.supportsCols(A.wo.typ, A.wo.cols)) return false;
+            if (A.wk) |wk| if (!device_mod.supportsQuant(wk.typ) or !device_mod.supportsCols(wk.typ, wk.cols)) return false;
+            if (A.wv) |wv| if (!device_mod.supportsQuant(wv.typ) or !device_mod.supportsCols(wv.typ, wv.cols)) return false;
+        },
+        .shortconv, .mla => return false,
+    }
+    switch (L.ffn) {
+        .dense => |*d| {
+            if (!device_mod.supportsQuant(d.w_gate.typ) or !device_mod.supportsCols(d.w_gate.typ, d.w_gate.cols)) return false;
+            if (!device_mod.supportsQuant(d.w_up.typ) or !device_mod.supportsCols(d.w_up.typ, d.w_up.cols)) return false;
+            if (!device_mod.supportsQuant(d.w_down.typ) or !device_mod.supportsCols(d.w_down.typ, d.w_down.cols)) return false;
+        },
+        .moe => return false,
+    }
+    return true;
+}
+
+const GgmlType = gguf.GgmlType;
+const Config = config_mod.Config;
+const LayerBackend = plan_mod.LayerBackend;
+const Allocator = std.mem.Allocator;
+
+pub const RocmWeights = if (!enabled) struct {} else struct {
+    const GpuBuf = device_mod.GpuBuf;
+
+    pub const RawGpuMat = struct {
+        buf: GpuBuf,
+        typ: GgmlType,
+        rows: usize,
+        cols: usize,
+    };
+
+    pub const LayerWeights = struct {
+        attn_norm: GpuBuf,
+        ffn_norm: GpuBuf,
+        post_mix_norm: ?GpuBuf = null,
+        post_ffn_norm: ?GpuBuf = null,
+        wq: RawGpuMat,
+        wk: ?RawGpuMat = null,
+        wv: ?RawGpuMat = null,
+        wo: RawGpuMat,
+        bq: ?GpuBuf = null,
+        bk: ?GpuBuf = null,
+        bv: ?GpuBuf = null,
+        q_norm: ?GpuBuf = null,
+        k_norm: ?GpuBuf = null,
+        w_gate: RawGpuMat,
+        w_up: RawGpuMat,
+        w_down: RawGpuMat,
+        kv_slot: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        n_rot: usize,
+        attn_scale: f32,
+        swa: bool,
+        has_kv: bool,
+        v_norm: bool,
+
+        fn deinit(self: *LayerWeights, dev: *Device) void {
+            self.attn_norm.deinit(dev);
+            self.ffn_norm.deinit(dev);
+            if (self.post_mix_norm) |*b| b.deinit(dev);
+            if (self.post_ffn_norm) |*b| b.deinit(dev);
+            self.wq.buf.deinit(dev);
+            if (self.wk) |*m| m.buf.deinit(dev);
+            if (self.wv) |*m| m.buf.deinit(dev);
+            self.wo.buf.deinit(dev);
+            if (self.bq) |*b| b.deinit(dev);
+            if (self.bk) |*b| b.deinit(dev);
+            if (self.bv) |*b| b.deinit(dev);
+            if (self.q_norm) |*b| b.deinit(dev);
+            if (self.k_norm) |*b| b.deinit(dev);
+            self.w_gate.buf.deinit(dev);
+            self.w_up.buf.deinit(dev);
+            self.w_down.buf.deinit(dev);
+        }
+    };
+
+    dev: *Device,
+    layer_backends: []LayerBackend,
+    layers: []?LayerWeights,
+    n_gpu_layers: usize,
+    inv_freq: GpuBuf,
+    inv_freq_swa: ?GpuBuf = null,
+    out_norm: ?GpuBuf = null,
+    output: ?RawGpuMat = null,
+    has_lm_head: bool = false,
+    all_layers_gpu: bool = false,
+
+    fn uploadMat(dev: *Device, raw: anytype) !RawGpuMat {
+        return .{
+            .buf = try dev.allocUpload(raw.bytes()),
+            .typ = raw.typ,
+            .rows = raw.rows,
+            .cols = raw.cols,
+        };
+    }
+
+    pub fn create(
+        gpa: Allocator,
+        custom_dll: ?[:0]const u8,
+        raw_layers: anytype,
+        layer_backends: []LayerBackend,
+        inv_freq_host: []const f32,
+        inv_freq_swa_host: []const f32,
+        out_norm_host: []const f32,
+        output_raw: anytype,
+    ) !*RocmWeights {
+        var n_gpu: usize = 0;
+        for (layer_backends) |b| if (b == .rocm) {
+            n_gpu += 1;
+        };
+
+        const dev = try Device.init(gpa, custom_dll);
+        errdefer dev.deinit();
+
+        const rlayers = try gpa.alloc(?LayerWeights, raw_layers.len);
+        @memset(rlayers, null);
+        errdefer {
+            for (rlayers) |*opt| if (opt.*) |*lw| lw.deinit(dev);
+            gpa.free(rlayers);
+        }
+
+        for (raw_layers, 0..) |*RL, i| {
+            if (layer_backends[i] != .rocm) continue;
+            const RA = switch (RL.mixer) {
+                .attention => |*a| a,
+                else => unreachable,
+            };
+            const RD = switch (RL.ffn) {
+                .dense => |*d| d,
+                else => unreachable,
+            };
+
+            var lw: LayerWeights = .{
+                .attn_norm = try dev.allocUpload(std.mem.sliceAsBytes(RL.attn_norm)),
+                .ffn_norm = try dev.allocUpload(std.mem.sliceAsBytes(RL.ffn_norm)),
+                .post_mix_norm = if (RL.post_mix_norm) |w| try dev.allocUpload(std.mem.sliceAsBytes(w)) else null,
+                .post_ffn_norm = if (RL.post_ffn_norm) |w| try dev.allocUpload(std.mem.sliceAsBytes(w)) else null,
+                .wq = try uploadMat(dev, &RA.wq),
+                .wk = if (RA.wk) |*wk| try uploadMat(dev, wk) else null,
+                .wv = if (RA.wv) |*wv| try uploadMat(dev, wv) else null,
+                .wo = try uploadMat(dev, &RA.wo),
+                .bq = if (RA.bq) |b| try dev.allocUpload(std.mem.sliceAsBytes(b)) else null,
+                .bk = if (RA.bk) |b| try dev.allocUpload(std.mem.sliceAsBytes(b)) else null,
+                .bv = if (RA.bv) |b| try dev.allocUpload(std.mem.sliceAsBytes(b)) else null,
+                .q_norm = if (RA.q_norm) |w| try dev.allocUpload(std.mem.sliceAsBytes(w)) else null,
+                .k_norm = if (RA.k_norm) |w| try dev.allocUpload(std.mem.sliceAsBytes(w)) else null,
+                .w_gate = try uploadMat(dev, &RD.w_gate),
+                .w_up = try uploadMat(dev, &RD.w_up),
+                .w_down = try uploadMat(dev, &RD.w_down),
+                .kv_slot = RA.kv_slot,
+                .n_kv_heads = RA.n_kv_heads,
+                .head_dim = RA.head_dim,
+                .q_dim = RA.q_dim,
+                .kv_dim = RA.kv_dim,
+                .n_rot = RA.n_rot,
+                .attn_scale = RA.attn_scale,
+                .swa = RA.swa,
+                .has_kv = RA.has_kv,
+                .v_norm = RA.v_norm,
+            };
+            errdefer lw.deinit(dev);
+            rlayers[i] = lw;
+        }
+
+        var inv_freq = try dev.allocUpload(std.mem.sliceAsBytes(inv_freq_host));
+        errdefer inv_freq.deinit(dev);
+        var inv_freq_swa: ?GpuBuf = if (inv_freq_swa_host.len > 0) try dev.allocUpload(std.mem.sliceAsBytes(inv_freq_swa_host)) else null;
+        errdefer if (inv_freq_swa) |*b| b.deinit(dev);
+
+        var out_norm: ?GpuBuf = null;
+        var output_mat: ?RawGpuMat = null;
+        var has_lm_head = false;
+        const all_gpu = (n_gpu == raw_layers.len and n_gpu > 0);
+        if (all_gpu and device_mod.supportsQuant(output_raw.typ) and device_mod.supportsCols(output_raw.typ, output_raw.cols)) {
+            const need_bytes: u64 = @as(u64, output_raw.rows) * output_raw.row_bytes + @as(u64, out_norm_host.len) * 4;
+            const vram = dev.vramInfo();
+            if (vram.free > need_bytes + (256 << 20)) {
+                if (dev.allocUpload(std.mem.sliceAsBytes(out_norm_host))) |on_buf| {
+                    if (uploadMat(dev, output_raw)) |om| {
+                        out_norm = on_buf;
+                        output_mat = om;
+                        has_lm_head = true;
+                    } else |_| {
+                        var tmp = on_buf;
+                        tmp.deinit(dev);
+                    }
+                } else |_| {}
+            }
+        }
+        try dev.sync();
+
+        const self = try gpa.create(RocmWeights);
+        self.* = .{
+            .dev = dev,
+            .layer_backends = layer_backends,
+            .layers = rlayers,
+            .n_gpu_layers = n_gpu,
+            .inv_freq = inv_freq,
+            .inv_freq_swa = inv_freq_swa,
+            .out_norm = out_norm,
+            .output = output_mat,
+            .has_lm_head = has_lm_head,
+            .all_layers_gpu = all_gpu,
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *RocmWeights, gpa: Allocator) void {
+        if (self.out_norm) |*b| b.deinit(self.dev);
+        if (self.output) |*m| m.buf.deinit(self.dev);
+        if (self.inv_freq_swa) |*b| b.deinit(self.dev);
+        self.inv_freq.deinit(self.dev);
+        for (self.layers) |*opt| if (opt.*) |*lw| lw.deinit(self.dev);
+        gpa.free(self.layers);
+        gpa.free(self.layer_backends);
+        self.dev.deinit();
+        gpa.destroy(self);
+    }
+};
+
+pub const RocmWorkspace = if (!enabled) struct {} else struct {
+    const GpuBuf = device_mod.GpuBuf;
+
+    gpa: Allocator,
+    dev: *Device,
+    weights: *const RocmWeights,
+    ctx: usize,
+    bmax: usize,
+    dim: usize,
+    vocab: usize,
+    max_hd: usize,
+
+    x: GpuBuf,
+    xn: GpuBuf,
+    xn_q8: ?GpuBuf,
+    q: GpuBuf,
+    k: GpuBuf,
+    v: GpuBuf,
+    att: GpuBuf,
+    att_q8: ?GpuBuf,
+    hb: GpuBuf,
+    hb2: GpuBuf,
+    hb_q8: ?GpuBuf,
+    tmp: GpuBuf,
+    logits: ?GpuBuf,
+    d_pos: ?GpuBuf,
+
+    k_cache: GpuBuf,
+    v_cache: GpuBuf,
+    slot_byte_offsets: []usize,
+    slot_max_pos: []u32,
+
+    decode_graph_short: device_mod.hipGraphExec_t = null,
+    decode_graph_long: device_mod.hipGraphExec_t = null,
+
+    pub fn create(gpa: Allocator, rw: *const RocmWeights, cfg: *const Config, n_attn_layers: usize, ctx: usize, bmax: usize, max_spec_plus1: usize) !*RocmWorkspace {
+        const dev = rw.dev;
+        const max_hd = @max(cfg.head_dim, cfg.effectiveHeadDimSwa());
+        const max_q_dim = cfg.n_heads * max_hd;
+        const max_kv_dim = cfg.n_kv_heads * max_hd;
+        const max_ffn_dim = cfg.ffn_dim;
+
+        var x = try dev.allocBuffer(bmax * cfg.dim * 4);
+        errdefer x.deinit(dev);
+        var xn = try dev.allocBuffer(bmax * cfg.dim * 4);
+        errdefer xn.deinit(dev);
+        var q = try dev.allocBuffer(bmax * max_q_dim * 4);
+        errdefer q.deinit(dev);
+        var k = try dev.allocBuffer(bmax * max_kv_dim * 4);
+        errdefer k.deinit(dev);
+        var v = try dev.allocBuffer(bmax * max_kv_dim * 4);
+        errdefer v.deinit(dev);
+        var att = try dev.allocBuffer(bmax * max_q_dim * 4);
+        errdefer att.deinit(dev);
+        var hb = try dev.allocBuffer(bmax * max_ffn_dim * 4);
+        errdefer hb.deinit(dev);
+        var hb2 = try dev.allocBuffer(bmax * max_ffn_dim * 4);
+        errdefer hb2.deinit(dev);
+        var tmp = try dev.allocBuffer(bmax * cfg.dim * 4);
+        errdefer tmp.deinit(dev);
+
+        var xn_q8: ?GpuBuf = if (cfg.dim % 32 == 0) try dev.allocBuffer(bmax * (cfg.dim / 32) * 40) else null;
+        errdefer if (xn_q8) |*b| b.deinit(dev);
+        var hb_q8: ?GpuBuf = if (max_ffn_dim % 32 == 0) try dev.allocBuffer(bmax * (max_ffn_dim / 32) * 40) else null;
+        errdefer if (hb_q8) |*b| b.deinit(dev);
+        var att_q8: ?GpuBuf = if (max_q_dim % 32 == 0) try dev.allocBuffer(bmax * (max_q_dim / 32) * 40) else null;
+        errdefer if (att_q8) |*b| b.deinit(dev);
+        var logits: ?GpuBuf = if (rw.has_lm_head) try dev.allocBuffer(max_spec_plus1 * cfg.vocab * 4) else null;
+        errdefer if (logits) |*b| b.deinit(dev);
+        var d_pos: ?GpuBuf = if (dev.supportsGraphs()) try dev.allocBuffer(4) else null;
+        errdefer if (d_pos) |*b| b.deinit(dev);
+
+        const slot_byte_offsets = try gpa.alloc(usize, @max(1, n_attn_layers));
+        errdefer gpa.free(slot_byte_offsets);
+        @memset(slot_byte_offsets, 0);
+        const slot_max_pos = try gpa.alloc(u32, @max(1, n_attn_layers));
+        errdefer gpa.free(slot_max_pos);
+        @memset(slot_max_pos, 0);
+
+        var total_bytes: usize = 0;
+        var seen = try gpa.alloc(bool, @max(1, n_attn_layers));
+        defer gpa.free(seen);
+        @memset(seen, false);
+        for (rw.layers) |opt_lw| {
+            if (opt_lw) |lw| {
+                if (lw.has_kv and !seen[lw.kv_slot]) {
+                    seen[lw.kv_slot] = true;
+                    const is_swa = lw.swa and cfg.swa_window > 0;
+                    const max_pos = if (is_swa and cfg.swa_window < ctx)
+                        @min(cfg.swa_window + bmax + 16, ctx)
+                    else
+                        ctx;
+                    slot_max_pos[lw.kv_slot] = @intCast(max_pos);
+                    slot_byte_offsets[lw.kv_slot] = total_bytes;
+                    total_bytes += std.mem.alignForward(usize, lw.n_kv_heads * max_pos * lw.head_dim * 2, 256);
+                }
+            }
+        }
+        var k_cache = try dev.allocBuffer(@max(256, total_bytes));
+        errdefer k_cache.deinit(dev);
+        var v_cache = try dev.allocBuffer(@max(256, total_bytes));
+        errdefer v_cache.deinit(dev);
+
+        const self = try gpa.create(RocmWorkspace);
+        self.* = .{
+            .gpa = gpa,
+            .dev = dev,
+            .weights = rw,
+            .ctx = ctx,
+            .bmax = bmax,
+            .dim = cfg.dim,
+            .vocab = cfg.vocab,
+            .max_hd = max_hd,
+            .x = x,
+            .xn = xn,
+            .xn_q8 = xn_q8,
+            .q = q,
+            .k = k,
+            .v = v,
+            .att = att,
+            .att_q8 = att_q8,
+            .hb = hb,
+            .hb2 = hb2,
+            .hb_q8 = hb_q8,
+            .tmp = tmp,
+            .logits = logits,
+            .d_pos = d_pos,
+            .k_cache = k_cache,
+            .v_cache = v_cache,
+            .slot_byte_offsets = slot_byte_offsets,
+            .slot_max_pos = slot_max_pos,
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *RocmWorkspace) void {
+        self.dev.graphDestroy(&self.decode_graph_short);
+        self.dev.graphDestroy(&self.decode_graph_long);
+        if (self.d_pos) |*b| b.deinit(self.dev);
+        if (self.logits) |*b| b.deinit(self.dev);
+        if (self.att_q8) |*b| b.deinit(self.dev);
+        if (self.hb_q8) |*b| b.deinit(self.dev);
+        if (self.xn_q8) |*b| b.deinit(self.dev);
+        self.v_cache.deinit(self.dev);
+        self.k_cache.deinit(self.dev);
+        self.gpa.free(self.slot_max_pos);
+        self.gpa.free(self.slot_byte_offsets);
+        self.tmp.deinit(self.dev);
+        self.hb2.deinit(self.dev);
+        self.hb.deinit(self.dev);
+        self.att.deinit(self.dev);
+        self.v.deinit(self.dev);
+        self.k.deinit(self.dev);
+        self.q.deinit(self.dev);
+        self.xn.deinit(self.dev);
+        self.x.deinit(self.dev);
+        self.gpa.destroy(self);
+    }
+
+    pub fn uploadX(self: *RocmWorkspace, x_host: []const f32) !void {
+        try self.dev.upload(self.x, std.mem.sliceAsBytes(x_host));
+    }
+
+    pub fn downloadX(self: *RocmWorkspace, x_host: []f32) !void {
+        try self.dev.download(self.x, std.mem.sliceAsBytes(x_host));
+    }
+
+    fn dispatchMatmul(self: *RocmWorkspace, mat: *const RocmWeights.RawGpuMat, x_f32: GpuBuf, x_q8: ?GpuBuf, out: GpuBuf, nt: usize, accumulate: bool) !void {
+        if (x_q8) |q| {
+            try self.dev.matvecQ8(mat.typ, mat.buf, x_f32, q, out, @intCast(mat.rows), @intCast(mat.cols), @intCast(nt), @intCast(mat.rows), accumulate, 1.0);
+        } else {
+            try self.dev.matvec(mat.typ, mat.buf, x_f32, out, @intCast(mat.rows), @intCast(mat.cols), @intCast(nt), @intCast(mat.rows), accumulate, 1.0);
+        }
+    }
+
+    pub fn recordLayer(
+        self: *RocmWorkspace,
+        cfg: *const Config,
+        il: usize,
+        nt: usize,
+        pos0: usize,
+        use_pos_buf: bool,
+        use_split_kv: bool,
+    ) !void {
+        const lw = &(self.weights.layers[il] orelse return error.InvalidConfig);
+        const dev = self.dev;
+        const nt32: u32 = @intCast(nt);
+        const dim32: u32 = @intCast(cfg.dim);
+        const hd32: u32 = @intCast(lw.head_dim);
+        const nh32: u32 = @intCast(cfg.n_heads);
+        const nkv32: u32 = @intCast(lw.n_kv_heads);
+        const nrot32: u32 = @intCast(lw.n_rot);
+
+        // 1. Pre-attention RMSNorm (+ fused Q8_1)
+        if (self.xn_q8) |q8| {
+            try dev.rmsnormQ8(self.x, lw.attn_norm, self.xn, q8, 0, dim32, nt32, cfg.eps);
+        } else {
+            try dev.rmsnormF32(self.x, lw.attn_norm, self.xn, 0, dim32, nt32, cfg.eps);
+        }
+
+        // 2. Q / K / V projections (+ optional Qwen2 biases)
+        try self.dispatchMatmul(&lw.wq, self.xn, self.xn_q8, self.q, nt, false);
+        if (lw.bq) |bq| try dev.addBiasRows(self.q, bq, @intCast(lw.q_dim), nt32);
+        if (lw.has_kv) {
+            try self.dispatchMatmul(&lw.wk.?, self.xn, self.xn_q8, self.k, nt, false);
+            if (lw.bk) |bk| try dev.addBiasRows(self.k, bk, @intCast(lw.kv_dim), nt32);
+            try self.dispatchMatmul(&lw.wv.?, self.xn, self.xn_q8, self.v, nt, false);
+            if (lw.bv) |bv| try dev.addBiasRows(self.v, bv, @intCast(lw.kv_dim), nt32);
+        }
+
+        // 3. Per-head Q/K/V norms (Gemma 3/4, Qwen3)
+        if (lw.q_norm) |qn| try dev.rmsnormHeads(self.q, qn, hd32, nh32, nt32, cfg.eps);
+        if (lw.has_kv) {
+            if (lw.k_norm) |kn| try dev.rmsnormHeads(self.k, kn, hd32, nkv32, nt32, cfg.eps);
+            if (lw.v_norm) try dev.rmsnormHeads(self.v, null, hd32, nkv32, nt32, cfg.eps);
+        }
+
+        // 4. RoPE + FP16 KV store + Attention (Flash-Prefill / Split-KV / fdot2 decode)
+        const is_swa = lw.swa and cfg.swa_window > 0;
+        const freq_buf = if (is_swa and self.weights.inv_freq_swa != null) self.weights.inv_freq_swa.? else self.weights.inv_freq;
+        const slot_off = self.slot_byte_offsets[lw.kv_slot];
+        const slot_max = self.slot_max_pos[lw.kv_slot];
+        const win32: u32 = if (is_swa) @intCast(cfg.swa_window) else 0;
+        if (use_pos_buf) {
+            const pb = self.d_pos.?;
+            try dev.ropeInplacePos(self.q, freq_buf, pb, hd32, nh32, nrot32, cfg.rope_neox);
+            if (lw.has_kv) {
+                try dev.ropeInplacePos(self.k, freq_buf, pb, hd32, nkv32, nrot32, cfg.rope_neox);
+                try dev.kvStoreF16Pos(self.k, self.v, self.k_cache, self.v_cache, slot_off, pb, nkv32, hd32, slot_max, is_swa);
+            }
+            try dev.attnCausalF16Pos(self.q, self.k_cache, self.v_cache, slot_off, self.att, pb, nh32, nkv32, hd32, slot_max, win32, is_swa, lw.attn_scale, use_split_kv, 8);
+        } else {
+            try dev.ropeInplace(self.q, freq_buf, hd32, nh32, nrot32, @intCast(pos0), nt32, cfg.rope_neox);
+            if (lw.has_kv) {
+                try dev.ropeInplace(self.k, freq_buf, hd32, nkv32, nrot32, @intCast(pos0), nt32, cfg.rope_neox);
+                try dev.kvStoreF16(self.k, self.v, self.k_cache, self.v_cache, slot_off, nkv32, hd32, slot_max, @intCast(pos0), nt32, is_swa);
+            }
+            try dev.attnCausalF16(self.q, self.k_cache, self.v_cache, slot_off, self.att, nh32, nkv32, hd32, slot_max, @intCast(pos0), nt32, win32, is_swa, lw.attn_scale);
+        }
+
+        // 5. Output projection + optional Gemma 3/4 sandwich norm
+        if (self.att_q8) |aq8| try dev.quantizeQ8_1(self.att, aq8, @intCast(lw.q_dim), nt32);
+        if (lw.post_mix_norm) |pmn| {
+            try self.dispatchMatmul(&lw.wo, self.att, self.att_q8, self.tmp, nt, false);
+            try dev.postNormAdd(self.x, self.tmp, pmn, dim32, nt32, cfg.eps);
+        } else {
+            try self.dispatchMatmul(&lw.wo, self.att, self.att_q8, self.x, nt, true);
+        }
+
+        // 6. Pre-FFN RMSNorm (+ fused Q8_1)
+        if (self.xn_q8) |q8| {
+            try dev.rmsnormQ8(self.x, lw.ffn_norm, self.xn, q8, 0, dim32, nt32, cfg.eps);
+        } else {
+            try dev.rmsnormF32(self.x, lw.ffn_norm, self.xn, 0, dim32, nt32, cfg.eps);
+        }
+
+        // 7. FFN Gate + Up + fused SwiGLU/GeGLU (+ Q8_1) + Down + optional sandwich norm
+        const l_ffn: u32 = @intCast(lw.w_gate.rows);
+        try self.dispatchMatmul(&lw.w_gate, self.xn, self.xn_q8, self.hb, nt, false);
+        try self.dispatchMatmul(&lw.w_up, self.xn, self.xn_q8, self.hb2, nt, false);
+        if (self.hb_q8) |hq8| {
+            try dev.siluGeluMulQ8(self.hb, self.hb2, self.hb, hq8, l_ffn, nt32, cfg.gelu);
+        } else {
+            var pg = self.hb.ptr;
+            var pu = self.hb2.ptr;
+            var pn: u32 = nt32 * l_ffn;
+            var pig: u32 = @intFromBool(cfg.gelu);
+            var params = [_]?*anyopaque{ @ptrCast(&pg), @ptrCast(&pu), @ptrCast(&pn), @ptrCast(&pig) };
+            if (dev.api.moduleLaunchKernel(dev.kernels.silu_gelu_mul, (pn + 63) / 64, 1, 1, 64, 1, 1, 0, dev.stream, &params, null) != 0)
+                return error.HipLaunchFailed;
+        }
+        if (lw.post_ffn_norm) |pfn| {
+            try self.dispatchMatmul(&lw.w_down, self.hb, self.hb_q8, self.tmp, nt, false);
+            try dev.postNormAdd(self.x, self.tmp, pfn, dim32, nt32, cfg.eps);
+        } else {
+            try self.dispatchMatmul(&lw.w_down, self.hb, self.hb_q8, self.x, nt, true);
+        }
+    }
+
+    pub fn enqueueLmHead(self: *RocmWorkspace, cfg: *const Config, start_tok: usize, n_logits: usize) !void {
+        const dev = self.dev;
+        const on = self.weights.out_norm.?;
+        const om = &(self.weights.output.?);
+        const lbuf = self.logits.?;
+        const start_off: u32 = @intCast(start_tok * cfg.dim);
+        const nl32: u32 = @intCast(n_logits);
+        if (self.xn_q8) |q8| {
+            try dev.rmsnormQ8(self.x, on, self.xn, q8, start_off, @intCast(cfg.dim), nl32, cfg.eps);
+            try self.dispatchMatmul(om, self.xn, q8, lbuf, n_logits, false);
+        } else {
+            try dev.rmsnormF32(self.x, on, self.xn, start_off, @intCast(cfg.dim), nl32, cfg.eps);
+            try self.dispatchMatmul(om, self.xn, null, lbuf, n_logits, false);
+        }
+        if (cfg.final_logit_softcapping > 0) {
+            try dev.softcapInplace(lbuf, @intCast(n_logits * cfg.vocab), cfg.final_logit_softcapping);
+        }
+    }
+
+    pub fn downloadLogits(self: *RocmWorkspace, dst: []f32) !void {
+        try self.dev.download(self.logits.?, std.mem.sliceAsBytes(dst));
+    }
+
+    /// Full GPU-resident single-token decode with zero-recapture HIP Graphs.
+    pub fn forwardAllGpuDecode(self: *RocmWorkspace, cfg: *const Config, x_host: []const f32, pos0: usize, logits_dst: []f32) !void {
+        const dev = self.dev;
+        try dev.upload(self.x, std.mem.sliceAsBytes(x_host));
+
+        const can_graph = (dev.supportsGraphs() and self.d_pos != null and
+            self.xn_q8 != null and self.hb_q8 != null and self.att_q8 != null);
+
+        if (can_graph) {
+            const pos_u32 = [1]u32{@intCast(pos0)};
+            try dev.upload(self.d_pos.?, std.mem.sliceAsBytes(&pos_u32));
+            const use_split = (pos0 >= 128 and self.max_hd <= 256);
+            const slot = if (use_split) &self.decode_graph_long else &self.decode_graph_short;
+            if (slot.* == null) {
+                if (use_split) try dev.prepareAttnSplitScratch(@intCast(cfg.n_heads), @intCast(self.max_hd), 8);
+                if (dev.graphBeginCapture()) |_| {
+                    var cap_ok = true;
+                    for (0..self.weights.layers.len) |il| {
+                        self.recordLayer(cfg, il, 1, pos0, true, use_split) catch {
+                            cap_ok = false;
+                            break;
+                        };
+                    }
+                    if (cap_ok) {
+                        self.enqueueLmHead(cfg, 0, 1) catch {
+                            cap_ok = false;
+                        };
+                    }
+                    const exec_res = dev.graphEndCapture();
+                    if (cap_ok) {
+                        if (exec_res) |ex| {
+                            slot.* = ex;
+                        } else |_| {
+                            for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+                            try self.enqueueLmHead(cfg, 0, 1);
+                        }
+                    } else {
+                        if (exec_res) |ex| {
+                            var tmp = ex;
+                            dev.graphDestroy(&tmp);
+                        } else |_| {}
+                        for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+                        try self.enqueueLmHead(cfg, 0, 1);
+                    }
+                } else |_| {
+                    for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+                    try self.enqueueLmHead(cfg, 0, 1);
+                }
+            }
+            if (slot.*) |ex| try dev.graphLaunch(ex);
+        } else {
+            for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+            try self.enqueueLmHead(cfg, 0, 1);
+        }
+        try self.downloadLogits(logits_dst);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Live RX 6800 XT / ROCm hardware differential tests
+
+test "ROCm gfx1030 kernels match CPU reference (when AMD HIP GPU present)" {
+    if (!enabled) return;
+    const quant = @import("../cpu/quant.zig");
+    const gpa = std.testing.allocator;
+    const dev = Device.init(gpa, null) catch return;
+    defer dev.deinit();
+
+    var prng = std.Random.DefaultPrng.init(2026);
+    const r = prng.random();
+
+    // 1. All 15 GGUF tensor formats at ntok = 1, 4 (mmvq) and ntok = 16 (tiled mmq)
+    const rows: u32 = 40;
+    const cols: u32 = 256;
+    const max_ntok: u32 = 16;
+    var hx: [max_ntok * cols]f32 = undefined;
+    for (&hx) |*v| v.* = r.floatNorm(f32);
+    var dx = try dev.allocUpload(std.mem.sliceAsBytes(&hx));
+    defer dx.deinit(dev);
+    var dout = try dev.allocBuffer(max_ntok * rows * 4);
+    defer dout.deinit(dev);
+
+    inline for ([_]GgmlType{
+        .f32, .f16, .bf16, .q8_0, .q4_0, .q4_1, .q5_0, .q5_1, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k,
+    }) |typ| {
+        const l = typ.layout().?;
+        const rb = cols / l.block * l.bytes;
+        const w_bytes = try gpa.alloc(u8, rows * rb);
+        defer gpa.free(w_bytes);
+        r.bytes(w_bytes);
+        const putF16 = struct {
+            fn f(dst: []u8, v: f32) void {
+                std.mem.writeInt(u16, dst[0..2], @bitCast(@as(f16, @floatCast(v))), .little);
+            }
+        }.f;
+        for (0..rows * (cols / l.block)) |b| {
+            const blk = w_bytes[b * l.bytes ..][0..l.bytes];
+            switch (typ) {
+                .q4_0, .q5_0, .q8_0 => putF16(blk[0..2], 0.01 + r.float(f32) * 0.05),
+                .q4_1, .q5_1, .q4_k, .q5_k => {
+                    putF16(blk[0..2], 0.01 + r.float(f32) * 0.05);
+                    putF16(blk[2..4], 0.01 + r.float(f32) * 0.05);
+                },
+                .q2_k => {
+                    putF16(blk[80..82], 0.01 + r.float(f32) * 0.05);
+                    putF16(blk[82..84], 0.01 + r.float(f32) * 0.05);
+                },
+                .q3_k => putF16(blk[108..110], 0.01 + r.float(f32) * 0.05),
+                .q6_k => putF16(blk[208..210], 0.01 + r.float(f32) * 0.05),
+                .f16 => putF16(blk[0..2], r.floatNorm(f32)),
+                .f32 => std.mem.writeInt(u32, blk[0..4], @bitCast(r.floatNorm(f32)), .little),
+                .bf16 => std.mem.writeInt(u16, blk[0..2], @truncate(@as(u32, @bitCast(r.floatNorm(f32))) >> 16), .little),
+                else => unreachable,
+            }
+        }
+        var dw = try dev.allocUpload(w_bytes);
+        defer dw.deinit(dev);
+
+        inline for ([_]u32{ 1, 4, 16 }) |ntok| {
+            try dev.matvec(typ, dw, dx, dout, rows, cols, ntok, rows, false, 0.75);
+            var hout: [ntok * rows]f32 = undefined;
+            try dev.download(dout, std.mem.sliceAsBytes(&hout));
+            var wf: [cols]f32 = undefined;
+            for (0..rows) |ri| {
+                quant.dequantRow(typ, w_bytes[ri * rb ..].ptr, &wf);
+                for (0..ntok) |t| {
+                    var ref: f64 = 0;
+                    var mag: f64 = 0;
+                    for (0..cols) |c| {
+                        const p = @as(f64, wf[c]) * hx[t * cols + c];
+                        ref += p;
+                        mag += @abs(p);
+                    }
+                    const want = ref * 0.75;
+                    const got = hout[t * rows + ri];
+                    const tol = (if (typ == .f32 or typ == .bf16) @as(f64, 1e-3) else if (typ == .f16) @as(f64, 2.5e-3) else @as(f64, 1.5e-2)) * mag + 1e-3;
+                    if (@abs(@as(f64, got) - want) > tol) {
+                        std.debug.print("ROCm matvec {s} nt={d} t={d} r={d}: got={d} want={d}\n", .{ @tagName(typ), ntok, t, ri, got, want });
+                        return error.GpuKernelMismatch;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Generalized Flash-Prefill (hd=64, 128, 256) + SWA ring-buffer wraparound
+    inline for (.{
+        .{ .hd = @as(u32, 64), .nh = @as(u32, 8), .nkv = @as(u32, 4), .is_swa = false },
+        .{ .hd = @as(u32, 128), .nh = @as(u32, 8), .nkv = @as(u32, 2), .is_swa = false },
+        .{ .hd = @as(u32, 256), .nh = @as(u32, 16), .nkv = @as(u32, 2), .is_swa = true },
+    }) |cfg_p| {
+        const nseq: u32 = 12;
+        const slot_max: u32 = if (cfg_p.is_swa) 8 else 32;
+        const swa_win: u32 = if (cfg_p.is_swa) 6 else 0;
+        const hq = try gpa.alloc(f32, nseq * cfg_p.nh * cfg_p.hd);
+        defer gpa.free(hq);
+        const hk = try gpa.alloc(f32, nseq * cfg_p.nkv * cfg_p.hd);
+        defer gpa.free(hk);
+        const hv = try gpa.alloc(f32, nseq * cfg_p.nkv * cfg_p.hd);
+        defer gpa.free(hv);
+        for (hq) |*v| v.* = r.floatNorm(f32) * 0.25;
+        for (hk) |*v| v.* = r.floatNorm(f32) * 0.25;
+        for (hv) |*v| v.* = r.floatNorm(f32) * 0.25;
+        var dq = try dev.allocUpload(std.mem.sliceAsBytes(hq));
+        defer dq.deinit(dev);
+        var dk = try dev.allocUpload(std.mem.sliceAsBytes(hk));
+        defer dk.deinit(dev);
+        var dv = try dev.allocUpload(std.mem.sliceAsBytes(hv));
+        defer dv.deinit(dev);
+        const kv_bytes: usize = @as(usize, cfg_p.nkv) * slot_max * cfg_p.hd * 2;
+        var dkc = try dev.allocBuffer(kv_bytes);
+        defer dkc.deinit(dev);
+        var dvc = try dev.allocBuffer(kv_bytes);
+        defer dvc.deinit(dev);
+        var datt = try dev.allocBuffer(hq.len * 4);
+        defer datt.deinit(dev);
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg_p.hd)));
+        if (cfg_p.is_swa) {
+            // Write tokens sequentially and verify wrapped ring-buffer read at final token
+            for (0..nseq) |ti| {
+                var dk_t = try dev.allocUpload(std.mem.sliceAsBytes(hk[ti * cfg_p.nkv * cfg_p.hd ..][0 .. cfg_p.nkv * cfg_p.hd]));
+                defer dk_t.deinit(dev);
+                var dv_t = try dev.allocUpload(std.mem.sliceAsBytes(hv[ti * cfg_p.nkv * cfg_p.hd ..][0 .. cfg_p.nkv * cfg_p.hd]));
+                defer dv_t.deinit(dev);
+                try dev.kvStoreF16(dk_t, dv_t, dkc, dvc, 0, cfg_p.nkv, cfg_p.hd, slot_max, @intCast(ti), 1, true);
+            }
+            var dq_last = try dev.allocUpload(std.mem.sliceAsBytes(hq[(nseq - 1) * cfg_p.nh * cfg_p.hd ..][0 .. cfg_p.nh * cfg_p.hd]));
+            defer dq_last.deinit(dev);
+            var do_last = try dev.allocBuffer(cfg_p.nh * cfg_p.hd * 4);
+            defer do_last.deinit(dev);
+            try dev.attnCausalF16(dq_last, dkc, dvc, 0, do_last, cfg_p.nh, cfg_p.nkv, cfg_p.hd, slot_max, nseq - 1, 1, swa_win, true, scale);
+            const got_last = try gpa.alloc(f32, cfg_p.nh * cfg_p.hd);
+            defer gpa.free(got_last);
+            try dev.download(do_last, std.mem.sliceAsBytes(got_last));
+            const lo = nseq - swa_win;
+            const gr = cfg_p.nh / cfg_p.nkv;
+            for (0..cfg_p.nh) |h| {
+                const kh = h / gr;
+                var sc: [12]f64 = undefined;
+                var mx: f64 = -std.math.inf(f64);
+                for (lo..nseq) |p| {
+                    var dot: f64 = 0;
+                    for (0..cfg_p.hd) |d| dot += @as(f64, hq[((nseq - 1) * cfg_p.nh + h) * cfg_p.hd + d]) * @as(f32, @floatCast(@as(f16, @floatCast(hk[(p * cfg_p.nkv + kh) * cfg_p.hd + d]))));
+                    sc[p] = dot * scale;
+                    mx = @max(mx, sc[p]);
+                }
+                var sm: f64 = 0;
+                for (lo..nseq) |p| {
+                    sc[p] = @exp(sc[p] - mx);
+                    sm += sc[p];
+                }
+                for (0..cfg_p.hd) |d| {
+                    var want: f64 = 0;
+                    for (lo..nseq) |p| want += (sc[p] / sm) * @as(f32, @floatCast(@as(f16, @floatCast(hv[(p * cfg_p.nkv + kh) * cfg_p.hd + d]))));
+                    try std.testing.expectApproxEqAbs(want, got_last[h * cfg_p.hd + d], 5e-3);
+                }
+            }
+        } else {
+            try dev.kvStoreF16(dk, dv, dkc, dvc, 0, cfg_p.nkv, cfg_p.hd, slot_max, 0, nseq, false);
+            try dev.attnCausalF16(dq, dkc, dvc, 0, datt, cfg_p.nh, cfg_p.nkv, cfg_p.hd, slot_max, 0, nseq, 0, false, scale);
+            const gatt = try gpa.alloc(f32, hq.len);
+            defer gpa.free(gatt);
+            try dev.download(datt, std.mem.sliceAsBytes(gatt));
+            const gr = cfg_p.nh / cfg_p.nkv;
+            for ([_]usize{ 0, 5, 11 }) |t_chk| {
+                for (0..cfg_p.nh) |h| {
+                    const kh = h / gr;
+                    var sc: [12]f64 = undefined;
+                    var mx: f64 = -std.math.inf(f64);
+                    for (0..t_chk + 1) |p| {
+                        var dot: f64 = 0;
+                        for (0..cfg_p.hd) |d| dot += @as(f64, hq[(t_chk * cfg_p.nh + h) * cfg_p.hd + d]) * @as(f32, @floatCast(@as(f16, @floatCast(hk[(p * cfg_p.nkv + kh) * cfg_p.hd + d]))));
+                        sc[p] = dot * scale;
+                        mx = @max(mx, sc[p]);
+                    }
+                    var sm: f64 = 0;
+                    for (0..t_chk + 1) |p| {
+                        sc[p] = @exp(sc[p] - mx);
+                        sm += sc[p];
+                    }
+                    for (0..cfg_p.hd) |d| {
+                        var want: f64 = 0;
+                        for (0..t_chk + 1) |p| want += (sc[p] / sm) * @as(f32, @floatCast(@as(f16, @floatCast(hv[(p * cfg_p.nkv + kh) * cfg_p.hd + d]))));
+                        try std.testing.expectApproxEqAbs(want, gatt[(t_chk * cfg_p.nh + h) * cfg_p.hd + d], 5e-3);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Gemma 3/4 ops: post_norm_add, softcap, GeGLU, and HIP Graph multi-pos replay
+    {
+        const dim_g: u32 = 256;
+        var h_x: [dim_g]f32 = undefined;
+        var h_t: [dim_g]f32 = undefined;
+        var h_w: [dim_g]f32 = undefined;
+        for (0..dim_g) |i| {
+            h_x[i] = r.floatNorm(f32);
+            h_t[i] = r.floatNorm(f32);
+            h_w[i] = 0.5 + r.float(f32);
+        }
+        var dx_g = try dev.allocUpload(std.mem.sliceAsBytes(&h_x));
+        defer dx_g.deinit(dev);
+        var dt_g = try dev.allocUpload(std.mem.sliceAsBytes(&h_t));
+        defer dt_g.deinit(dev);
+        var dw_g = try dev.allocUpload(std.mem.sliceAsBytes(&h_w));
+        defer dw_g.deinit(dev);
+        try dev.postNormAdd(dx_g, dt_g, dw_g, dim_g, 1, 1e-5);
+        var h_out: [dim_g]f32 = undefined;
+        try dev.download(dx_g, std.mem.sliceAsBytes(&h_out));
+        var ss: f64 = 0;
+        for (h_t) |v| ss += @as(f64, v) * v;
+        const inv: f32 = @floatCast(1.0 / @sqrt(ss / @as(f64, dim_g) + 1e-5));
+        for (0..dim_g) |i| try std.testing.expectApproxEqAbs(h_x[i] + h_t[i] * inv * h_w[i], h_out[i], 1e-4);
+
+        try dev.softcapInplace(dx_g, dim_g, 30.0);
+        var h_sc: [dim_g]f32 = undefined;
+        try dev.download(dx_g, std.mem.sliceAsBytes(&h_sc));
+        for (0..dim_g) |i| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(30.0 * std.math.tanh(@as(f64, h_out[i]) / 30.0))), h_sc[i], 1e-4);
+
+        var dq8 = try dev.allocBuffer((dim_g / 32) * 40);
+        defer dq8.deinit(dev);
+        try dev.siluGeluMulQ8(dt_g, dw_g, dx_g, dq8, dim_g, 1, true);
+        var h_ge: [dim_g]f32 = undefined;
+        try dev.download(dx_g, std.mem.sliceAsBytes(&h_ge));
+        for (0..dim_g) |i| {
+            const g = h_t[i];
+            const k0: f32 = 1.5957691216057307;
+            const k1: f32 = 0.044715;
+            const want = (if (g <= -10.0) @as(f32, 0.0) else if (g >= 10.0) g else g / (1.0 + @exp(-k0 * g * (1.0 + k1 * g * g)))) * h_w[i];
+            try std.testing.expectApproxEqAbs(want, h_ge[i], 1e-4);
+        }
+
+        if (dev.supportsGraphs()) {
+            const nh: u32 = 4;
+            const nkv: u32 = 2;
+            const hd: u32 = 64;
+            const slot_max: u32 = 16;
+            const kv_b: usize = @as(usize, nkv) * slot_max * hd * 2;
+            const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+            var inv_f: [hd / 2]f32 = undefined;
+            for (&inv_f, 0..) |*f, i| f.* = @floatCast(std.math.pow(f64, 10000.0, -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(hd))));
+            var df = try dev.allocUpload(std.mem.sliceAsBytes(&inv_f));
+            defer df.deinit(dev);
+            var dq = try dev.allocBuffer(nh * hd * 4);
+            defer dq.deinit(dev);
+            var dk = try dev.allocBuffer(nkv * hd * 4);
+            defer dk.deinit(dev);
+            var dv = try dev.allocBuffer(nkv * hd * 4);
+            defer dv.deinit(dev);
+            var dkg = try dev.allocBuffer(kv_b);
+            defer dkg.deinit(dev);
+            var dvg = try dev.allocBuffer(kv_b);
+            defer dvg.deinit(dev);
+            var dke = try dev.allocBuffer(kv_b);
+            defer dke.deinit(dev);
+            var dve = try dev.allocBuffer(kv_b);
+            defer dve.deinit(dev);
+            var dog = try dev.allocBuffer(nh * hd * 4);
+            defer dog.deinit(dev);
+            var doe = try dev.allocBuffer(nh * hd * 4);
+            defer doe.deinit(dev);
+            var dpos = try dev.allocBuffer(4);
+            defer dpos.deinit(dev);
+
+            var gexec: device_mod.hipGraphExec_t = null;
+            defer dev.graphDestroy(&gexec);
+            try dev.graphBeginCapture();
+            try dev.ropeInplacePos(dq, df, dpos, hd, nh, hd, true);
+            try dev.ropeInplacePos(dk, df, dpos, hd, nkv, hd, true);
+            try dev.kvStoreF16Pos(dk, dv, dkg, dvg, 0, dpos, nkv, hd, slot_max, false);
+            try dev.attnCausalF16Pos(dq, dkg, dvg, 0, dog, dpos, nh, nkv, hd, slot_max, 0, false, scale, false, 1);
+            gexec = try dev.graphEndCapture();
+
+            for (0..4) |pi| {
+                var hq1: [nh * hd]f32 = undefined;
+                var hk1: [nkv * hd]f32 = undefined;
+                var hv1: [nkv * hd]f32 = undefined;
+                for (&hq1) |*v| v.* = r.floatNorm(f32);
+                for (&hk1) |*v| v.* = r.floatNorm(f32);
+                for (&hv1) |*v| v.* = r.floatNorm(f32);
+                const pa = [1]u32{@intCast(pi)};
+                try dev.upload(dpos, std.mem.sliceAsBytes(&pa));
+                try dev.upload(dq, std.mem.sliceAsBytes(&hq1));
+                try dev.upload(dk, std.mem.sliceAsBytes(&hk1));
+                try dev.upload(dv, std.mem.sliceAsBytes(&hv1));
+                try dev.graphLaunch(gexec);
+                var og: [nh * hd]f32 = undefined;
+                try dev.download(dog, std.mem.sliceAsBytes(&og));
+
+                try dev.upload(dq, std.mem.sliceAsBytes(&hq1));
+                try dev.upload(dk, std.mem.sliceAsBytes(&hk1));
+                try dev.upload(dv, std.mem.sliceAsBytes(&hv1));
+                try dev.ropeInplace(dq, df, hd, nh, hd, @intCast(pi), 1, true);
+                try dev.ropeInplace(dk, df, hd, nkv, hd, @intCast(pi), 1, true);
+                try dev.kvStoreF16(dk, dv, dke, dve, 0, nkv, hd, slot_max, @intCast(pi), 1, false);
+                try dev.attnCausalF16(dq, dke, dve, 0, doe, nh, nkv, hd, slot_max, @intCast(pi), 1, 0, false, scale);
+                var oe: [nh * hd]f32 = undefined;
+                try dev.download(doe, std.mem.sliceAsBytes(&oe));
+                for (og, oe) |gv, ev| try std.testing.expectApproxEqAbs(ev, gv, 1e-4);
+            }
+        }
+    }
+}

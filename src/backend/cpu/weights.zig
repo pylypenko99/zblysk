@@ -15,6 +15,7 @@ const matmul_mod = @import("matmul.zig");
 const lm_head = @import("lm_head.zig");
 const plan_mod = @import("../plan.zig");
 pub const vk_backend = @import("../vulkan/backend.zig");
+pub const rocm_backend = @import("../rocm/backend.zig");
 
 const Pool = pool_mod.Pool;
 const Chunks = pool_mod.Chunks;
@@ -143,7 +144,7 @@ fn collectMatmulTensors(
     errdefer list.deinit(gpa);
     for (layers, 0..) |*L, i| {
         if (layer_backends) |lb| {
-            if (lb[i] == .vulkan) continue;
+            if (lb[i] != .cpu) continue;
         }
         switch (L.mixer) {
             .attention => |*A| {
@@ -210,17 +211,34 @@ pub const CpuModel = struct {
     owned: std.ArrayList([]f32) = .empty,
     cpu_weights: CpuWeights = .{},
     vk_weights: vk_backend.OptionalWeights = .{},
+    rocm_weights: rocm_backend.OptionalWeights = .{},
 
     pub inline fn gpuLayerCount(self: *const CpuModel) usize {
-        return self.vk_weights.gpuLayerCount();
+        const rc = self.rocm_weights.gpuLayerCount();
+        return if (rc > 0) rc else self.vk_weights.gpuLayerCount();
     }
 
     pub inline fn isGpuLayer(self: *const CpuModel, il: usize) bool {
-        return self.vk_weights.isGpuLayer(il);
+        return self.rocm_weights.isGpuLayer(il) or self.vk_weights.isGpuLayer(il);
+    }
+
+    pub inline fn isRocmLayer(self: *const CpuModel, il: usize) bool {
+        return self.rocm_weights.isGpuLayer(il);
+    }
+
+    pub inline fn gpuBackendName(self: *const CpuModel) []const u8 {
+        if (self.rocm_weights.gpuLayerCount() > 0) return "rocm";
+        if (self.vk_weights.gpuLayerCount() > 0) return "vulkan";
+        return "cpu";
     }
 
     pub inline fn gpuDeviceName(self: *const CpuModel) []const u8 {
+        if (self.rocm_weights.gpuLayerCount() > 0) return self.rocm_weights.deviceName();
         return self.vk_weights.deviceName();
+    }
+
+    pub inline fn rocmProps(self: *const CpuModel) ?*const rocm_backend.GpuProps {
+        return self.rocm_weights.props();
     }
 
     /// Consume a backend-agnostic `ModelDesc` and materialize CPU weights.
@@ -331,19 +349,43 @@ pub const CpuModel = struct {
 
         var vk_w: vk_backend.OptionalWeights = .{};
         errdefer vk_w.deinit(gpa);
+        var rocm_w: rocm_backend.OptionalWeights = .{};
+        errdefer rocm_w.deinit(gpa);
         var layer_backends_slice: ?[]const plan_mod.LayerBackend = null;
-        if (vk_backend.enabled and opts.gpu_layers > 0) {
-            const lb = try plan_mod.planLayerBackends(gpa, desc.layers, opts.gpu_layers, vk_backend.supportsLayer);
-            var n_gpu: usize = 0;
-            for (lb) |b| if (b == .vulkan) {
-                n_gpu += 1;
-            };
-            if (n_gpu > 0) {
-                errdefer gpa.free(lb);
-                vk_w.ptr = try vk_backend.VulkanWeights.create(gpa, desc.layers, lb);
-                layer_backends_slice = lb;
-            } else {
-                gpa.free(lb);
+        if (opts.gpu_layers > 0 and opts.gpu_backend != .cpu) {
+            const want_rocm = (opts.gpu_backend == .rocm or opts.gpu_backend == .auto) and rocm_backend.enabled;
+            if (want_rocm) {
+                const lb = try plan_mod.planLayerBackendsFor(gpa, desc.layers, opts.gpu_layers, .rocm, rocm_backend.supportsLayer);
+                var n_gpu: usize = 0;
+                for (lb) |b| if (b == .rocm) {
+                    n_gpu += 1;
+                };
+                if (n_gpu > 0) {
+                    if (rocm_backend.RocmWeights.create(gpa, opts.hip_dll, desc.layers, lb, desc.inv_freq, desc.inv_freq_swa, desc.out_norm, &desc.output)) |rw| {
+                        rocm_w.ptr = rw;
+                        layer_backends_slice = lb;
+                    } else |err| {
+                        gpa.free(lb);
+                        if (opts.gpu_backend == .rocm) return err;
+                    }
+                } else {
+                    gpa.free(lb);
+                }
+            }
+            const want_vk = layer_backends_slice == null and (opts.gpu_backend == .vulkan or opts.gpu_backend == .auto) and vk_backend.enabled;
+            if (want_vk) {
+                const lb = try plan_mod.planLayerBackendsFor(gpa, desc.layers, opts.gpu_layers, .vulkan, vk_backend.supportsLayer);
+                var n_gpu: usize = 0;
+                for (lb) |b| if (b == .vulkan) {
+                    n_gpu += 1;
+                };
+                if (n_gpu > 0) {
+                    errdefer gpa.free(lb);
+                    vk_w.ptr = try vk_backend.VulkanWeights.create(gpa, desc.layers, lb);
+                    layer_backends_slice = lb;
+                } else {
+                    gpa.free(lb);
+                }
             }
         }
 
@@ -383,6 +425,7 @@ pub const CpuModel = struct {
             .owned = desc.owned,
             .cpu_weights = cw,
             .vk_weights = vk_w,
+            .rocm_weights = rocm_w,
         };
 
         for (desc.layers[0..desc.n_initialized_layers]) |*RL| {
@@ -411,6 +454,7 @@ pub const CpuModel = struct {
         gpa.free(self.inv_freq_swa);
         self.cpu_weights.deinit(gpa);
         self.vk_weights.deinit(gpa);
+        self.rocm_weights.deinit(gpa);
         self.file.deinit(gpa);
     }
 

@@ -1,4 +1,4 @@
-//! Cross-platform OS abstractions for zinfer (Linux & Windows).
+//! Cross-platform OS abstractions for zblysk (Linux & Windows).
 //! Provides memory mapping (mmap / VirtualAlloc) and console signal handlers
 //! without external C runtime dependencies (`link_libc = false`).
 

@@ -299,7 +299,7 @@ test "gguf_writer roundtrip preserves raw KVs, overrides, and tensor bytes" {
     var dw: std.Io.Writer = .fixed(&dst_buf);
     const overrides = [_]KvOverride{
         .{ .key = "general.file_type", .val = .{ .u32 = 15 } },
-        .{ .key = "zinfer.quantizer", .val = .{ .string = "pmm-fwht" } },
+        .{ .key = "zblysk.quantizer", .val = .{ .string = "pmm-fwht" } },
     };
     const specs = [_]TensorSpec{
         .{ .name = "t0", .dims = .{ 4, 1, 1, 1 }, .n_dims = 1, .typ = .f32, .nbytes = 16 },
@@ -315,7 +315,7 @@ test "gguf_writer roundtrip preserves raw KVs, overrides, and tensor bytes" {
 
     try std.testing.expectEqualStrings("llama", parsed.getString("general.architecture").?);
     try std.testing.expectEqual(@as(u64, 15), parsed.getUint("general.file_type").?);
-    try std.testing.expectEqualStrings("pmm-fwht", parsed.getString("zinfer.quantizer").?);
+    try std.testing.expectEqualStrings("pmm-fwht", parsed.getString("zblysk.quantizer").?);
     try std.testing.expectApproxEqAbs(@as(f64, 10000.0), parsed.getFloat("llama.rope.freq_base").?, 1e-6);
     try std.testing.expectEqual(true, parsed.getBool("tokenizer.ggml.add_bos_token").?);
     var sit = parsed.getArray("tokenizer.ggml.tokens").?.strings().?;

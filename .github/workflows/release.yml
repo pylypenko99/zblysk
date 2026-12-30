@@ -32,42 +32,42 @@ jobs:
         run: |
           zig build -Doptimize=fast -Dcpu=x86_64_v3 -Dstrip=true
           mkdir -p release-assets
-          cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-avx2
+          cp zig-out/bin/zblysk release-assets/zblysk-linux-x86_64-avx2
 
       - name: Build AVX-512 binary (x86_64-v4)
         run: |
           zig build -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
-          cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-avx512
+          cp zig-out/bin/zblysk release-assets/zblysk-linux-x86_64-avx512
 
       - name: Build Portable Baseline binary (x86_64-baseline)
         run: |
           zig build -Doptimize=fast -Dcpu=baseline -Dstrip=true
-          cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-baseline
+          cp zig-out/bin/zblysk release-assets/zblysk-linux-x86_64-baseline
 
       - name: Build Windows Baseline binary
         run: |
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=baseline -Dstrip=true
-          cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-baseline.exe
+          cp zig-out/bin/zblysk.exe release-assets/zblysk-windows-x86_64-baseline.exe
 
       - name: Build Windows AVX2 binary
         run: |
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dstrip=true
-          cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-avx2.exe
+          cp zig-out/bin/zblysk.exe release-assets/zblysk-windows-x86_64-avx2.exe
 
       - name: Build Windows AVX-512 binary
         run: |
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
-          cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-avx512.exe
+          cp zig-out/bin/zblysk.exe release-assets/zblysk-windows-x86_64-avx512.exe
 
       - name: Build Linux AVX2 Vulkan binary (x86_64-v3)
         run: |
           zig build -Doptimize=fast -Dcpu=x86_64_v3 -Dvulkan=true -Dstrip=true
-          cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-avx2-vulkan
+          cp zig-out/bin/zblysk release-assets/zblysk-linux-x86_64-avx2-vulkan
 
       - name: Build Windows AVX2 Vulkan binary
         run: |
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dvulkan=true -Dstrip=true
-          cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-avx2-vulkan.exe
+          cp zig-out/bin/zblysk.exe release-assets/zblysk-windows-x86_64-avx2-vulkan.exe
 
       - name: Generate SHA256 Checksums
         run: |

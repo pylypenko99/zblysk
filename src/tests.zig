@@ -26,6 +26,7 @@ test {
     _ = @import("backend/cpu/backend.zig");
     _ = @import("backend/ref/scalar.zig");
     _ = @import("backend/vulkan/backend.zig");
+    _ = @import("backend/rocm/backend.zig");
 
     // arch
     _ = @import("arch/loader.zig");

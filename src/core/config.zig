@@ -76,13 +76,24 @@ pub const Config = struct {
     }
 };
 
+pub const GpuBackendChoice = enum {
+    auto,
+    rocm,
+    vulkan,
+    cpu,
+};
+
 pub const LoadOptions = struct {
     /// Interleave weights for the x8 kernels (otherwise plain per-row kernels).
     repack: bool = true,
     /// Fast two-stage coarse-to-fine output projection on lm_head.
     prune_vocab: bool = true,
-    /// Number of transformer layers to offload to Vulkan GPU (0 = CPU only).
+    /// Number of transformer layers to offload to GPU (0 = CPU only).
     gpu_layers: usize = 0,
+    /// GPU backend preference when gpu_layers > 0.
+    gpu_backend: GpuBackendChoice = .auto,
+    /// Optional explicit path to amdhip64 DLL/SO for ROCm backend.
+    hip_dll: ?[:0]const u8 = null,
 };
 
 pub const ParsedConfig = struct {
