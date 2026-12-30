@@ -192,6 +192,13 @@ pub const Sampler = struct {
         }
     }
 
+    pub fn isPureGreedy(s: *const Sampler) bool {
+        const inv_t = 1.0 / s.p.temp;
+        return (!(s.p.temp > 0) or !std.math.isFinite(inv_t)) and
+            s.p.repeat_penalty == 1.0 and
+            s.p.dry_multiplier == 0.0;
+    }
+
     /// Pick the next token with its confidence margin; `logits` is modified in place by the penalty.
     pub fn sampleWithMargin(s: *Sampler, logits: []f32) SampleResult {
         if (logits.len == 0) return .{ .tok = 0, .margin = 0 };

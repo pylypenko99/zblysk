@@ -641,14 +641,20 @@ inline fn attnPrefillImpl(
 
     const kh: u32 = @intCast(@workGroupId(0));
     if (kh >= n_kv) return;
-    const t0: u32 = @intCast(@workGroupId(1) * 4);
     const lane: u32 = @intCast(@workItemId(0));
     const wy: u32 = @intCast(@workItemId(1));
     const tid: u32 = wy * 32 + lane;
     const g: u32 = n_heads / n_kv;
-    const g_idx: u32 = @intCast(@workGroupId(2) * 8 + wy);
-    const active: bool = g_idx < g;
+    const g_w: u32 = if (g < 8) g else 8;
+    const t_waves: u32 = 8 / g_w;
+    const t_block: u32 = t_waves * 4;
+    const tw: u32 = wy / g_w;
+    const gw: u32 = wy % g_w;
+    const g_idx: u32 = @intCast(@workGroupId(2) * g_w + gw);
+    const active: bool = (tw < t_waves) and (g_idx < g);
     const h: u32 = if (active) (kh * g + g_idx) else 0;
+    const t_wg0: u32 = @intCast(@workGroupId(1) * t_block);
+    const t0: u32 = t_wg0 + tw * 4;
     const kv_base = @as(usize, kh) * @as(usize, slot_max_pos) * @as(usize, PAIRS);
     const k_u32: [*]addrspace(.global) const u32 = @ptrCast(@alignCast(k_cache));
     const v_u32: [*]addrspace(.global) const u32 = @ptrCast(@alignCast(v_cache));
@@ -678,9 +684,9 @@ inline fn attnPrefillImpl(
         }
     }
 
-    const t_last = if (t0 + 4 <= ntok) t0 + 3 else ntok - 1;
-    const max_np = pos0 + t_last + 1;
-    const first_np = pos0 + t0 + 1;
+    const t_wg_last = if (t_wg0 + t_block <= ntok) (t_wg0 + t_block - 1) else (ntok - 1);
+    const max_np = pos0 + t_wg_last + 1;
+    const first_np = pos0 + t_wg0 + 1;
     const min_lo = if (swa_window > 0 and first_np > swa_window) first_np - swa_window else 0;
 
     const l_krow: u32 = tid >> 4;
@@ -2195,3 +2201,101 @@ pub export fn mmq_q4_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.glob
 pub export fn mmq_q5_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q5_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
 pub export fn mmq_q6_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q6_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
 pub export fn mmq_iq4_xs(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.iq4_xs, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
+
+// ---------------------------------------------------------------------------
+// Two-stage GPU argmax (zero-copy greedy decode, tie prefers smaller index)
+
+var lds_am_v: [8]f32 addrspace(.shared) = undefined;
+var lds_am_i: [8]u32 addrspace(.shared) = undefined;
+
+inline fn waveReduceArgmax32(val: f32, idx: u32) struct { v: f32, i: u32 } {
+    var bv = val;
+    var bi = idx;
+    inline for (.{ 0x111, 0x112, 0x114, 0x118 }) |ctrl| {
+        const vb: i32 = @bitCast(bv);
+        const ib: i32 = @bitCast(bi);
+        const ov: f32 = @bitCast(@"llvm.amdgcn.update.dpp.i32"(vb, vb, ctrl, 0xf, 0xf, false));
+        const oi: u32 = @bitCast(@"llvm.amdgcn.update.dpp.i32"(ib, ib, ctrl, 0xf, 0xf, false));
+        if (ov > bv or (ov == bv and oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    const lo_v: f32 = @bitCast(@"llvm.amdgcn.readlane"(@bitCast(bv), 15));
+    const lo_i: u32 = @bitCast(@"llvm.amdgcn.readlane"(@bitCast(bi), 15));
+    const hi_v: f32 = @bitCast(@"llvm.amdgcn.readlane"(@bitCast(bv), 31));
+    const hi_i: u32 = @bitCast(@"llvm.amdgcn.readlane"(@bitCast(bi), 31));
+    if (hi_v > lo_v or (hi_v == lo_v and hi_i < lo_i)) {
+        return .{ .v = hi_v, .i = hi_i };
+    }
+    return .{ .v = lo_v, .i = lo_i };
+}
+
+pub export fn argmax_stage1(
+    logits: [*]addrspace(.global) const f32,
+    out_vals: [*]addrspace(.global) f32,
+    out_idxs: [*]addrspace(.global) u32,
+    n: u32,
+    n_wg: u32,
+) callconv(.kernel) void {
+    const lane: u32 = @intCast(@workItemId(0));
+    const wy: u32 = @intCast(@workItemId(1));
+    const wg: u32 = @intCast(@workGroupId(0));
+    const tid: u32 = wy * 32 + lane;
+    const stride: u32 = n_wg * 256;
+
+    var bv: f32 = -3.402823466e+38;
+    var bi: u32 = 0xFFFFFFFF;
+    var i: u32 = wg * 256 + tid;
+    while (i < n) : (i += stride) {
+        const v = logits[i];
+        if (v > bv or (v == bv and i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+
+    const wr = waveReduceArgmax32(bv, bi);
+    if (lane == 0) {
+        lds_am_v[wy] = wr.v;
+        lds_am_i[wy] = wr.i;
+    }
+    barrier();
+
+    if (wy == 0) {
+        const sv: f32 = if (lane < 8) lds_am_v[lane] else -3.402823466e+38;
+        const si: u32 = if (lane < 8) lds_am_i[lane] else 0xFFFFFFFF;
+        const br = waveReduceArgmax32(sv, si);
+        if (lane == 0) {
+            out_vals[wg] = br.v;
+            out_idxs[wg] = br.i;
+        }
+    }
+}
+
+pub export fn argmax_stage2(
+    in_vals: [*]addrspace(.global) const f32,
+    in_idxs: [*]addrspace(.global) const u32,
+    out_tok: [*]addrspace(.global) u32,
+    n_blocks: u32,
+) callconv(.kernel) void {
+    const lane: u32 = @intCast(@workItemId(0));
+    const wy: u32 = @intCast(@workItemId(1));
+    const tid: u32 = wy * 32 + lane;
+
+    const sv: f32 = if (tid < n_blocks) in_vals[tid] else -3.402823466e+38;
+    const si: u32 = if (tid < n_blocks) in_idxs[tid] else 0xFFFFFFFF;
+    const wr = waveReduceArgmax32(sv, si);
+    if (lane == 0) {
+        lds_am_v[wy] = wr.v;
+        lds_am_i[wy] = wr.i;
+    }
+    barrier();
+
+    if (wy == 0) {
+        const lv: f32 = if (lane < 8) lds_am_v[lane] else -3.402823466e+38;
+        const li: u32 = if (lane < 8) lds_am_i[lane] else 0xFFFFFFFF;
+        const br = waveReduceArgmax32(lv, li);
+        if (lane == 0) out_tok[0] = br.i;
+    }
+}

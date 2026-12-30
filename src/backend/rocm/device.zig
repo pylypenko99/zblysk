@@ -187,6 +187,8 @@ const Kernels = struct {
     silu_gelu_mul_q8_1: hipFunction_t,
     silu_gelu_mul: hipFunction_t,
     softcap_inplace: hipFunction_t,
+    argmax_stage1: hipFunction_t,
+    argmax_stage2: hipFunction_t,
     rope_inplace: hipFunction_t,
     rope_inplace_pos: hipFunction_t,
     kv_store_f16: hipFunction_t,
@@ -626,6 +628,26 @@ pub const Device = struct {
             return error.HipLaunchFailed;
     }
 
+    pub fn argmaxF32(self: *const Device, logits: GpuBuf, scratch_2048: GpuBuf, out_tok_u32: GpuBuf, n: u32) !void {
+        const n_blocks: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (n + 1023) / 1024));
+        var pl = logits.ptr;
+        var pvals = scratch_2048.ptr;
+        var pidxs: ?*anyopaque = @ptrFromInt(@intFromPtr(scratch_2048.ptr.?) + 1024);
+        var pn = n;
+        var pnb = n_blocks;
+        {
+            var params = [_]?*anyopaque{ @ptrCast(&pl), @ptrCast(&pvals), @ptrCast(&pidxs), @ptrCast(&pn), @ptrCast(&pnb) };
+            if (self.api.moduleLaunchKernel(self.kernels.argmax_stage1, n_blocks, 1, 1, 32, 8, 1, 0, self.stream, &params, null) != 0)
+                return error.HipLaunchFailed;
+        }
+        var pout = out_tok_u32.ptr;
+        {
+            var params = [_]?*anyopaque{ @ptrCast(&pvals), @ptrCast(&pidxs), @ptrCast(&pout), @ptrCast(&pnb) };
+            if (self.api.moduleLaunchKernel(self.kernels.argmax_stage2, 1, 1, 1, 32, 8, 1, 0, self.stream, &params, null) != 0)
+                return error.HipLaunchFailed;
+        }
+    }
+
     pub fn ropeInplace(self: *const Device, v: GpuBuf, inv_freq: GpuBuf, head_dim: u32, n_heads: u32, n_rot: u32, pos0: u32, ntok: u32, neox: bool) !void {
         var pv = v.ptr;
         var pf = inv_freq.ptr;
@@ -728,8 +750,13 @@ pub const Device = struct {
         } else null;
         if (prefill_k) |pk| {
             const g: u32 = n_heads / n_kv;
+            const g_w: u32 = @min(g, 8);
+            const t_waves: u32 = 8 / g_w;
+            const t_block: u32 = t_waves * 4;
+            const grid_y: u32 = (ntok + t_block - 1) / t_block;
+            const grid_z: u32 = (g + g_w - 1) / g_w;
             var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&po), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&pmc), @ptrCast(&p0), @ptrCast(&pnt), @ptrCast(&pwin), @ptrCast(&psw), @ptrCast(&psc) };
-            if (self.api.moduleLaunchKernel(pk, n_kv, (ntok + 3) / 4, (g + 7) / 8, 32, 8, 1, 0, self.stream, &params, null) != 0)
+            if (self.api.moduleLaunchKernel(pk, n_kv, grid_y, grid_z, 32, 8, 1, 0, self.stream, &params, null) != 0)
                 return error.HipLaunchFailed;
             return;
         }

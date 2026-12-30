@@ -320,6 +320,10 @@ pub const RocmWeights = if (!enabled) struct {} else struct {
 pub const RocmWorkspace = if (!enabled) struct {} else struct {
     const GpuBuf = device_mod.GpuBuf;
 
+    inline fn subBuf(base: GpuBuf, byte_off: usize, size: usize) GpuBuf {
+        return .{ .ptr = @ptrFromInt(@intFromPtr(base.ptr.?) + byte_off), .size = size };
+    }
+
     gpa: Allocator,
     dev: *Device,
     weights: *const RocmWeights,
@@ -329,8 +333,17 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
     vocab: usize,
     max_hd: usize,
 
+    // Owning allocations (freed in destroy).
     x: GpuBuf,
     xn: GpuBuf,
+    scratch_a: GpuBuf,
+    scratch_b: GpuBuf,
+    scratch_q8: ?GpuBuf,
+    logits: ?GpuBuf,
+    d_pos: ?GpuBuf,
+    d_argmax: ?GpuBuf,
+
+    // Non-owning aliased views into xn / scratch_a / scratch_b / scratch_q8.
     xn_q8: ?GpuBuf,
     q: GpuBuf,
     k: GpuBuf,
@@ -341,8 +354,6 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
     hb2: GpuBuf,
     hb_q8: ?GpuBuf,
     tmp: GpuBuf,
-    logits: ?GpuBuf,
-    d_pos: ?GpuBuf,
 
     k_cache: GpuBuf,
     v_cache: GpuBuf,
@@ -351,6 +362,8 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
 
     decode_graph_short: device_mod.hipGraphExec_t = null,
     decode_graph_long: device_mod.hipGraphExec_t = null,
+    decode_graph_short_argmax: device_mod.hipGraphExec_t = null,
+    decode_graph_long_argmax: device_mod.hipGraphExec_t = null,
 
     pub fn create(gpa: Allocator, rw: *const RocmWeights, cfg: *const Config, n_attn_layers: usize, ctx: usize, bmax: usize, max_spec_plus1: usize) !*RocmWorkspace {
         const dev = rw.dev;
@@ -359,35 +372,41 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
         const max_kv_dim = cfg.n_kv_heads * max_hd;
         const max_ffn_dim = cfg.ffn_dim;
 
+        const q_sz = bmax * max_q_dim * 4;
+        const k_sz = bmax * max_kv_dim * 4;
+        const v_sz = bmax * max_kv_dim * 4;
+        const q_sz_a = std.mem.alignForward(usize, q_sz, 256);
+        const k_sz_a = std.mem.alignForward(usize, k_sz, 256);
+        const v_sz_a = std.mem.alignForward(usize, v_sz, 256);
+        const hb_sz = bmax * max_ffn_dim * 4;
+        const att_sz = q_sz;
+
+        const xn_q8_sz: usize = if (cfg.dim % 32 == 0) bmax * (cfg.dim / 32) * 40 else 0;
+        const att_q8_sz: usize = if (max_q_dim % 32 == 0) bmax * (max_q_dim / 32) * 40 else 0;
+        const hb_q8_sz: usize = if (max_ffn_dim % 32 == 0) bmax * (max_ffn_dim / 32) * 40 else 0;
+        const q8_arena_sz = @max(xn_q8_sz, @max(att_q8_sz, hb_q8_sz));
+
         var x = try dev.allocBuffer(bmax * cfg.dim * 4);
         errdefer x.deinit(dev);
         var xn = try dev.allocBuffer(bmax * cfg.dim * 4);
         errdefer xn.deinit(dev);
-        var q = try dev.allocBuffer(bmax * max_q_dim * 4);
-        errdefer q.deinit(dev);
-        var k = try dev.allocBuffer(bmax * max_kv_dim * 4);
-        errdefer k.deinit(dev);
-        var v = try dev.allocBuffer(bmax * max_kv_dim * 4);
-        errdefer v.deinit(dev);
-        var att = try dev.allocBuffer(bmax * max_q_dim * 4);
-        errdefer att.deinit(dev);
-        var hb = try dev.allocBuffer(bmax * max_ffn_dim * 4);
-        errdefer hb.deinit(dev);
-        var hb2 = try dev.allocBuffer(bmax * max_ffn_dim * 4);
-        errdefer hb2.deinit(dev);
-        var tmp = try dev.allocBuffer(bmax * cfg.dim * 4);
-        errdefer tmp.deinit(dev);
+        var scratch_a = try dev.allocBuffer(@max(hb_sz, q_sz_a + k_sz_a + v_sz_a));
+        errdefer scratch_a.deinit(dev);
+        var scratch_b = try dev.allocBuffer(@max(hb_sz, att_sz));
+        errdefer scratch_b.deinit(dev);
+        var scratch_q8: ?GpuBuf = if (q8_arena_sz > 0) try dev.allocBuffer(q8_arena_sz) else null;
+        errdefer if (scratch_q8) |*b| b.deinit(dev);
 
-        var xn_q8: ?GpuBuf = if (cfg.dim % 32 == 0) try dev.allocBuffer(bmax * (cfg.dim / 32) * 40) else null;
-        errdefer if (xn_q8) |*b| b.deinit(dev);
-        var hb_q8: ?GpuBuf = if (max_ffn_dim % 32 == 0) try dev.allocBuffer(bmax * (max_ffn_dim / 32) * 40) else null;
-        errdefer if (hb_q8) |*b| b.deinit(dev);
-        var att_q8: ?GpuBuf = if (max_q_dim % 32 == 0) try dev.allocBuffer(bmax * (max_q_dim / 32) * 40) else null;
-        errdefer if (att_q8) |*b| b.deinit(dev);
         var logits: ?GpuBuf = if (rw.has_lm_head) try dev.allocBuffer(max_spec_plus1 * cfg.vocab * 4) else null;
         errdefer if (logits) |*b| b.deinit(dev);
         var d_pos: ?GpuBuf = if (dev.supportsGraphs()) try dev.allocBuffer(4) else null;
         errdefer if (d_pos) |*b| b.deinit(dev);
+        var d_argmax: ?GpuBuf = if (rw.has_lm_head) try dev.allocBuffer(2048 + 256) else null;
+        errdefer if (d_argmax) |*b| b.deinit(dev);
+
+        const xn_q8: ?GpuBuf = if (xn_q8_sz > 0) subBuf(scratch_q8.?, 0, xn_q8_sz) else null;
+        const att_q8: ?GpuBuf = if (att_q8_sz > 0) subBuf(scratch_q8.?, 0, att_q8_sz) else null;
+        const hb_q8: ?GpuBuf = if (hb_q8_sz > 0) subBuf(scratch_q8.?, 0, hb_q8_sz) else null;
 
         const slot_byte_offsets = try gpa.alloc(usize, @max(1, n_attn_layers));
         errdefer gpa.free(slot_byte_offsets);
@@ -432,18 +451,22 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
             .max_hd = max_hd,
             .x = x,
             .xn = xn,
-            .xn_q8 = xn_q8,
-            .q = q,
-            .k = k,
-            .v = v,
-            .att = att,
-            .att_q8 = att_q8,
-            .hb = hb,
-            .hb2 = hb2,
-            .hb_q8 = hb_q8,
-            .tmp = tmp,
+            .scratch_a = scratch_a,
+            .scratch_b = scratch_b,
+            .scratch_q8 = scratch_q8,
             .logits = logits,
             .d_pos = d_pos,
+            .d_argmax = d_argmax,
+            .xn_q8 = xn_q8,
+            .q = subBuf(scratch_a, 0, q_sz),
+            .k = subBuf(scratch_a, q_sz_a, k_sz),
+            .v = subBuf(scratch_a, q_sz_a + k_sz_a, v_sz),
+            .att = subBuf(scratch_b, 0, att_sz),
+            .att_q8 = att_q8,
+            .hb = subBuf(scratch_a, 0, hb_sz),
+            .hb2 = subBuf(scratch_b, 0, hb_sz),
+            .hb_q8 = hb_q8,
+            .tmp = xn,
             .k_cache = k_cache,
             .v_cache = v_cache,
             .slot_byte_offsets = slot_byte_offsets,
@@ -455,22 +478,18 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
     pub fn destroy(self: *RocmWorkspace) void {
         self.dev.graphDestroy(&self.decode_graph_short);
         self.dev.graphDestroy(&self.decode_graph_long);
+        self.dev.graphDestroy(&self.decode_graph_short_argmax);
+        self.dev.graphDestroy(&self.decode_graph_long_argmax);
+        if (self.d_argmax) |*b| b.deinit(self.dev);
         if (self.d_pos) |*b| b.deinit(self.dev);
         if (self.logits) |*b| b.deinit(self.dev);
-        if (self.att_q8) |*b| b.deinit(self.dev);
-        if (self.hb_q8) |*b| b.deinit(self.dev);
-        if (self.xn_q8) |*b| b.deinit(self.dev);
         self.v_cache.deinit(self.dev);
         self.k_cache.deinit(self.dev);
         self.gpa.free(self.slot_max_pos);
         self.gpa.free(self.slot_byte_offsets);
-        self.tmp.deinit(self.dev);
-        self.hb2.deinit(self.dev);
-        self.hb.deinit(self.dev);
-        self.att.deinit(self.dev);
-        self.v.deinit(self.dev);
-        self.k.deinit(self.dev);
-        self.q.deinit(self.dev);
+        if (self.scratch_q8) |*b| b.deinit(self.dev);
+        self.scratch_b.deinit(self.dev);
+        self.scratch_a.deinit(self.dev);
         self.xn.deinit(self.dev);
         self.x.deinit(self.dev);
         self.gpa.destroy(self);
@@ -674,6 +693,77 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
             try self.enqueueLmHead(cfg, 0, 1);
         }
         try self.downloadLogits(logits_dst);
+    }
+
+    /// Full GPU-resident single-token greedy decode with in-graph 2-stage argmax (downloads 4 bytes only).
+    pub fn forwardAllGpuDecodeArgmax(self: *RocmWorkspace, cfg: *const Config, x_host: []const f32, pos0: usize) !u32 {
+        const dev = self.dev;
+        const am_buf = self.d_argmax.?;
+        const out_tok_buf = subBuf(am_buf, 2048, 4);
+        const vocab32: u32 = @intCast(cfg.vocab);
+        try dev.upload(self.x, std.mem.sliceAsBytes(x_host));
+
+        const can_graph = (dev.supportsGraphs() and self.d_pos != null and
+            self.xn_q8 != null and self.hb_q8 != null and self.att_q8 != null);
+
+        if (can_graph) {
+            const pos_u32 = [1]u32{@intCast(pos0)};
+            try dev.upload(self.d_pos.?, std.mem.sliceAsBytes(&pos_u32));
+            const use_split = (pos0 >= 128 and self.max_hd <= 256);
+            const slot = if (use_split) &self.decode_graph_long_argmax else &self.decode_graph_short_argmax;
+            if (slot.* == null) {
+                if (use_split) try dev.prepareAttnSplitScratch(@intCast(cfg.n_heads), @intCast(self.max_hd), 8);
+                if (dev.graphBeginCapture()) |_| {
+                    var cap_ok = true;
+                    for (0..self.weights.layers.len) |il| {
+                        self.recordLayer(cfg, il, 1, pos0, true, use_split) catch {
+                            cap_ok = false;
+                            break;
+                        };
+                    }
+                    if (cap_ok) {
+                        self.enqueueLmHead(cfg, 0, 1) catch {
+                            cap_ok = false;
+                        };
+                    }
+                    if (cap_ok) {
+                        dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32) catch {
+                            cap_ok = false;
+                        };
+                    }
+                    const exec_res = dev.graphEndCapture();
+                    if (cap_ok) {
+                        if (exec_res) |ex| {
+                            slot.* = ex;
+                        } else |_| {
+                            for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+                            try self.enqueueLmHead(cfg, 0, 1);
+                            try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+                        }
+                    } else {
+                        if (exec_res) |ex| {
+                            var tmp = ex;
+                            dev.graphDestroy(&tmp);
+                        } else |_| {}
+                        for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+                        try self.enqueueLmHead(cfg, 0, 1);
+                        try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+                    }
+                } else |_| {
+                    for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+                    try self.enqueueLmHead(cfg, 0, 1);
+                    try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+                }
+            }
+            if (slot.*) |ex| try dev.graphLaunch(ex);
+        } else {
+            for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+            try self.enqueueLmHead(cfg, 0, 1);
+            try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+        }
+        var tok: [1]u32 = undefined;
+        try dev.download(out_tok_buf, std.mem.sliceAsBytes(&tok));
+        return tok[0];
     }
 };
 
@@ -980,6 +1070,180 @@ test "ROCm gfx1030 kernels match CPU reference (when AMD HIP GPU present)" {
                 try dev.download(doe, std.mem.sliceAsBytes(&oe));
                 for (og, oe) |gv, ev| try std.testing.expectApproxEqAbs(ev, gv, 1e-4);
             }
+        }
+    }
+
+    // 4. Full-wave GQA attn_prefill (ntok = 33, non-multiple of 16) across g = 1, 2, 4 + SWA wraparound
+    {
+        const ntok_p: u32 = 33;
+        const hd_p: u32 = 128;
+        const swa_p: u32 = 8;
+        const slot_max_p: u32 = 24;
+        const scale_p: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd_p)));
+        const gqa_cases = [_]struct { nh: u32, nkv: u32, is_swa: bool }{
+            .{ .nh = 4, .nkv = 4, .is_swa = false }, // g = 1
+            .{ .nh = 8, .nkv = 4, .is_swa = false }, // g = 2 (Gemma 3 shape)
+            .{ .nh = 8, .nkv = 2, .is_swa = false }, // g = 4
+            .{ .nh = 8, .nkv = 4, .is_swa = true }, // g = 2 + SWA ring wrap
+        };
+        for (gqa_cases) |tc| {
+            const q_len = @as(usize, ntok_p) * tc.nh * hd_p;
+            const kv_len = @as(usize, ntok_p) * tc.nkv * hd_p;
+            const hq = try gpa.alloc(f32, q_len);
+            defer gpa.free(hq);
+            const hk = try gpa.alloc(f32, kv_len);
+            defer gpa.free(hk);
+            const hv = try gpa.alloc(f32, kv_len);
+            defer gpa.free(hv);
+            for (hq) |*v| v.* = r.floatNorm(f32) * 0.25;
+            for (hk) |*v| v.* = r.floatNorm(f32) * 0.25;
+            for (hv) |*v| v.* = r.floatNorm(f32) * 0.25;
+            var dq = try dev.allocUpload(std.mem.sliceAsBytes(hq));
+            defer dq.deinit(dev);
+            var dk = try dev.allocUpload(std.mem.sliceAsBytes(hk));
+            defer dk.deinit(dev);
+            var dv = try dev.allocUpload(std.mem.sliceAsBytes(hv));
+            defer dv.deinit(dev);
+            const sm = if (tc.is_swa) slot_max_p else ntok_p;
+            const kv_b: usize = @as(usize, tc.nkv) * sm * hd_p * 2;
+            var dkc = try dev.allocBuffer(kv_b);
+            defer dkc.deinit(dev);
+            var dvc = try dev.allocBuffer(kv_b);
+            defer dvc.deinit(dev);
+            var datt = try dev.allocBuffer(q_len * 4);
+            defer datt.deinit(dev);
+            const sw_arg: u32 = if (tc.is_swa) swa_p else 0;
+            // For SWA wrap with slot_max=24 and ntok=33, write chunks in order so final tile wraps correctly
+            if (tc.is_swa) {
+                const p_first: u32 = 17;
+                // Write in two chunks (0..17, 17..33) with slot_max=24 >= swa(8)+sub_nt(16)
+                // so no token inside any query's SWA window is overwritten while wrapping past 24.
+                try dev.kvStoreF16(dk, dv, dkc, dvc, 0, tc.nkv, hd_p, sm, 0, p_first, true);
+                const sub_nt: u32 = ntok_p - p_first;
+                const kv_off = @as(usize, p_first) * tc.nkv * hd_p;
+                var dk_sub = try dev.allocUpload(std.mem.sliceAsBytes(hk[kv_off .. kv_off + @as(usize, sub_nt) * tc.nkv * hd_p]));
+                defer dk_sub.deinit(dev);
+                var dv_sub = try dev.allocUpload(std.mem.sliceAsBytes(hv[kv_off .. kv_off + @as(usize, sub_nt) * tc.nkv * hd_p]));
+                defer dv_sub.deinit(dev);
+                try dev.kvStoreF16(dk_sub, dv_sub, dkc, dvc, 0, tc.nkv, hd_p, sm, p_first, sub_nt, true);
+                const q_off = @as(usize, p_first) * tc.nh * hd_p;
+                var dq_sub = try dev.allocUpload(std.mem.sliceAsBytes(hq[q_off .. q_off + @as(usize, sub_nt) * tc.nh * hd_p]));
+                defer dq_sub.deinit(dev);
+                var do_sub = try dev.allocBuffer(@as(usize, sub_nt) * tc.nh * hd_p * 4);
+                defer do_sub.deinit(dev);
+                try dev.attnCausalF16(dq_sub, dkc, dvc, 0, do_sub, tc.nh, tc.nkv, hd_p, sm, p_first, sub_nt, sw_arg, true, scale_p);
+                const got = try gpa.alloc(f32, @as(usize, sub_nt) * tc.nh * hd_p);
+                defer gpa.free(got);
+                try dev.download(do_sub, std.mem.sliceAsBytes(got));
+                const gr = tc.nh / tc.nkv;
+                for ([_]usize{ 0, 7, 15 }) |ti| {
+                    const p_cur: usize = p_first + ti;
+                    const lo: usize = if (p_cur + 1 > swa_p) p_cur + 1 - swa_p else 0;
+                    for (0..tc.nh) |h| {
+                        const kh = h / gr;
+                        var sc: [33]f64 = undefined;
+                        var mx: f64 = -std.math.inf(f64);
+                        for (lo..p_cur + 1) |p| {
+                            var dot: f64 = 0;
+                            for (0..hd_p) |d| dot += @as(f64, hq[(p_cur * tc.nh + h) * hd_p + d]) * @as(f32, @floatCast(@as(f16, @floatCast(hk[(p * tc.nkv + kh) * hd_p + d]))));
+                            sc[p] = dot * scale_p;
+                            mx = @max(mx, sc[p]);
+                        }
+                        var smv: f64 = 0;
+                        for (lo..p_cur + 1) |p| {
+                            sc[p] = @exp(sc[p] - mx);
+                            smv += sc[p];
+                        }
+                        for (0..hd_p) |d| {
+                            var want: f64 = 0;
+                            for (lo..p_cur + 1) |p| want += (sc[p] / smv) * @as(f32, @floatCast(@as(f16, @floatCast(hv[(p * tc.nkv + kh) * hd_p + d]))));
+                            try std.testing.expectApproxEqAbs(want, got[(ti * tc.nh + h) * hd_p + d], 5e-3);
+                        }
+                    }
+                }
+            } else {
+                try dev.kvStoreF16(dk, dv, dkc, dvc, 0, tc.nkv, hd_p, sm, 0, ntok_p, false);
+                try dev.attnCausalF16(dq, dkc, dvc, 0, datt, tc.nh, tc.nkv, hd_p, sm, 0, ntok_p, 0, false, scale_p);
+                const got = try gpa.alloc(f32, q_len);
+                defer gpa.free(got);
+                try dev.download(datt, std.mem.sliceAsBytes(got));
+                const gr = tc.nh / tc.nkv;
+                for ([_]usize{ 0, 15, 16, 31, 32 }) |t_chk| {
+                    for (0..tc.nh) |h| {
+                        const kh = h / gr;
+                        var sc: [33]f64 = undefined;
+                        var mx: f64 = -std.math.inf(f64);
+                        for (0..t_chk + 1) |p| {
+                            var dot: f64 = 0;
+                            for (0..hd_p) |d| dot += @as(f64, hq[(t_chk * tc.nh + h) * hd_p + d]) * @as(f32, @floatCast(@as(f16, @floatCast(hk[(p * tc.nkv + kh) * hd_p + d]))));
+                            sc[p] = dot * scale_p;
+                            mx = @max(mx, sc[p]);
+                        }
+                        var smv: f64 = 0;
+                        for (0..t_chk + 1) |p| {
+                            sc[p] = @exp(sc[p] - mx);
+                            smv += sc[p];
+                        }
+                        for (0..hd_p) |d| {
+                            var want: f64 = 0;
+                            for (0..t_chk + 1) |p| want += (sc[p] / smv) * @as(f32, @floatCast(@as(f16, @floatCast(hv[(p * tc.nkv + kh) * hd_p + d]))));
+                            try std.testing.expectApproxEqAbs(want, got[(t_chk * tc.nh + h) * hd_p + d], 5e-3);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Two-stage GPU argmax on Gemma 3 vocab size (262208): random, all-neg, edges, and ties
+    {
+        const n_am: usize = 262208;
+        const hl = try gpa.alloc(f32, n_am);
+        defer gpa.free(hl);
+        var d_sc = try dev.allocBuffer(2048 + 256);
+        defer d_sc.deinit(dev);
+        const d_out = RocmWorkspace.subBuf(d_sc, 2048, 4);
+        var d_l = try dev.allocBuffer(n_am * 4);
+        defer d_l.deinit(dev);
+
+        const cases = [_]u32{ 0, 1, 2, 3, 4 };
+        for (cases) |cid| {
+            switch (cid) {
+                0 => for (hl) |*v| {
+                    v.* = r.floatNorm(f32) * 10.0;
+                },
+                1 => for (hl) |*v| {
+                    v.* = -10.0 - r.float(f32) * 100.0;
+                },
+                2 => {
+                    for (hl) |*v| v.* = -1.0;
+                    hl[0] = 5.0;
+                },
+                3 => {
+                    for (hl) |*v| v.* = -1.0;
+                    hl[n_am - 1] = 5.0;
+                },
+                4 => {
+                    for (hl) |*v| v.* = 0.0;
+                    hl[12345] = 7.5;
+                    hl[200000] = 7.5;
+                    hl[n_am - 1] = 7.5;
+                },
+                else => unreachable,
+            }
+            var want: u32 = 0;
+            var want_v: f32 = hl[0];
+            for (hl[1..], 1..) |v, idx| {
+                if (v > want_v) {
+                    want_v = v;
+                    want = @intCast(idx);
+                }
+            }
+            try dev.upload(d_l, std.mem.sliceAsBytes(hl));
+            try dev.argmaxF32(d_l, d_sc, d_out, @intCast(n_am));
+            var got: [1]u32 = undefined;
+            try dev.download(d_out, std.mem.sliceAsBytes(&got));
+            try std.testing.expectEqual(want, got[0]);
         }
     }
 }

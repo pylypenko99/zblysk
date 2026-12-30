@@ -441,6 +441,37 @@ pub const State = struct {
     pub fn forward(s: *State, tokens: []const u32) ![]f32 {
         return s.forwardN(tokens, 1);
     }
+
+    pub inline fn supportsGpuGreedy(s: *const State) bool {
+        if (!rocm_backend.enabled) return false;
+        const rw = s.model.rocm_weights.ptr orelse return false;
+        return s.rocm_ws.hasGpu() and rw.all_layers_gpu and rw.has_lm_head and !trace.enabled;
+    }
+
+    /// Single-token greedy decode step; keeps argmax on GPU when possible (4-byte D2H copy).
+    pub fn forwardGreedy(s: *State, tok: u32) !u32 {
+        if (tok >= s.model.cfg.vocab) return error.InvalidToken;
+        if (s.pos + 1 > s.ctx) return error.ContextFull;
+        if (rocm_backend.enabled) {
+            if (s.supportsGpuGreedy()) {
+                const rocm_ws = s.rocm_ws.ptr.?;
+                CpuBackend.embedTokens(&s.ws, s.model, &.{tok});
+                const next_tok = try rocm_ws.forwardAllGpuDecodeArgmax(&s.model.cfg, s.ws.x[0..s.model.cfg.dim], s.pos);
+                s.pos += 1;
+                return next_tok;
+            }
+        }
+        const logits = try s.forward(&.{tok});
+        var best: u32 = 0;
+        var best_v: f32 = logits[0];
+        for (logits[1..], 1..) |v, idx| {
+            if (v > best_v) {
+                best_v = v;
+                best = @intCast(idx);
+            }
+        }
+        return best;
+    }
 };
 
 test "State.forwardN matches sequential forward across attention and Gemma4 V-norm/RoPE" {

@@ -808,19 +808,25 @@ pub const Gen = struct {
             if (k == 0) {
                 tree_pending_len = 0;
                 cand_tree.count = 0;
-                const l = try g.st.forward(&.{cur_tok});
-                // Keep the draft level with the target unless its round above
-                // already consumed cur_tok (first draft sample was EOG).
-                if (d) |dst| {
-                    if (dst.pos < g.st.pos) _ = try dst.forwardN(&.{cur_tok}, 0);
-                }
-                const res = g.maskAndSample(l) orelse {
-                    try stopper.flush(sink);
-                    g.stats.t_gen_ns += timer.lap();
-                    return null;
+                const fast_greedy = (d == null and g.draft_k == 0 and g.json_validator == null and g.smp.isPureGreedy() and g.st.supportsGpuGreedy());
+                const next_tok: u32 = if (fast_greedy) blk: {
+                    const nt_g = try g.st.forwardGreedy(cur_tok);
+                    break :blk nt_g;
+                } else blk: {
+                    const l = try g.st.forward(&.{cur_tok});
+                    // Keep the draft level with the target unless its round above
+                    // already consumed cur_tok (first draft sample was EOG).
+                    if (d) |dst| {
+                        if (dst.pos < g.st.pos) _ = try dst.forwardN(&.{cur_tok}, 0);
+                    }
+                    const res = g.maskAndSample(l) orelse {
+                        try stopper.flush(sink);
+                        g.stats.t_gen_ns += timer.lap();
+                        return null;
+                    };
+                    if (g.draft_adaptive) adaptive.recordMargin(res.margin);
+                    break :blk res.tok;
                 };
-                const next_tok = res.tok;
-                if (g.draft_adaptive) adaptive.recordMargin(res.margin);
                 if (g.tok.isEog(next_tok)) {
                     try stopper.flush(sink);
                     g.stats.t_gen_ns += timer.lap();

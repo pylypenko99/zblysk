@@ -1148,8 +1148,7 @@ fn bench(gpa: std.mem.Allocator, io: std.Io, st: *model_mod.State, pp: usize, tg
         _ = timer.lap();
         var t: u32 = 1;
         for (0..tg) |_| {
-            const l = try st.forward(&.{t});
-            t = sampler_mod.argmax(l);
+            t = try st.forwardGreedy(t);
         }
         const ns = timer.lap();
         const tps = if (ns == 0) 0.0 else @as(f64, @floatFromInt(tg)) * 1e9 / @as(f64, @floatFromInt(ns));
