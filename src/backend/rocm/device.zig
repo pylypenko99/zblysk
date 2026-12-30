@@ -182,6 +182,7 @@ const Kernels = struct {
     rmsnorm_q8_1: hipFunction_t,
     rmsnorm_f32: hipFunction_t,
     post_norm_add: hipFunction_t,
+    post_norm_add_rmsnorm_q8: hipFunction_t,
     rmsnorm_heads: hipFunction_t,
     add_bias_rows: hipFunction_t,
     silu_gelu_mul_q8_1: hipFunction_t,
@@ -193,6 +194,8 @@ const Kernels = struct {
     rope_inplace_pos: hipFunction_t,
     kv_store_f16: hipFunction_t,
     kv_store_f16_pos: hipFunction_t,
+    qkv_norm_rope_kv_store: hipFunction_t,
+    qkv_norm_rope_kv_store_pos: hipFunction_t,
     attn_causal_f16: hipFunction_t,
     attn_causal_f16_pos: hipFunction_t,
     attn_causal_f16_d512: hipFunction_t,
@@ -202,7 +205,15 @@ const Kernels = struct {
     attn_prefill_f16_d256: hipFunction_t,
     attn_split_f16: hipFunction_t,
     attn_split_f16_pos: hipFunction_t,
+    attn_split_f16_g2_d256: hipFunction_t,
+    attn_split_f16_g2_d256_pos: hipFunction_t,
+    attn_split_f16_g4_d128: hipFunction_t,
+    attn_split_f16_g4_d128_pos: hipFunction_t,
     attn_split_join: hipFunction_t,
+    mmvq_gate_up_act_q8_q4_k: hipFunction_t,
+    mmvq_gate_up_act_q8_q6_k: hipFunction_t,
+    mmvq_gate_up_act_q8_q8_0: hipFunction_t,
+    mmvq_gate_up_act_q8_q4_0: hipFunction_t,
     mmvq_f32: hipFunction_t,
     mmvq_f16_n1: hipFunction_t,
     mmvq_f16_n4: hipFunction_t,
@@ -260,6 +271,10 @@ const Kernels = struct {
     mmvq_iq4_xs_n4: hipFunction_t,
     mmvq_iq4_xs_n8: hipFunction_t,
     mmq_iq4_xs: hipFunction_t,
+    mmq128_q4_k: hipFunction_t,
+    mmq128_q6_k: hipFunction_t,
+    mmq128_q8_0: hipFunction_t,
+    mmq128_q4_0: hipFunction_t,
 
     fn load(api: *const Api, mod: hipModule_t) !Kernels {
         var k: Kernels = undefined;
@@ -285,6 +300,15 @@ pub fn supportsCols(typ: GgmlType, cols: usize) bool {
         .f16, .bf16 => cols % 2 == 0,
         .q8_0, .q4_0, .q4_1, .q5_0, .q5_1 => cols % 32 == 0,
         .q2_k, .q3_k, .q4_k, .q5_k, .q6_k => cols % 256 == 0,
+        else => false,
+    };
+}
+
+pub fn supportsFusedGateUp(typ: GgmlType, cols: usize, rows: usize) bool {
+    if (rows % 32 != 0) return false;
+    return switch (typ) {
+        .q4_k, .q6_k => cols % 256 == 0,
+        .q8_0, .q4_0 => cols % 32 == 0,
         else => false,
     };
 }
@@ -587,6 +611,63 @@ pub const Device = struct {
             return error.HipLaunchFailed;
     }
 
+    pub fn postNormAddRmsnormQ8(
+        self: *const Device,
+        x: GpuBuf,
+        tmp: GpuBuf,
+        w_post: GpuBuf,
+        w_next: GpuBuf,
+        dst_f32: GpuBuf,
+        dst_q8: GpuBuf,
+        dim: u32,
+        ntok: u32,
+        eps: f32,
+    ) !void {
+        var px = x.ptr;
+        var pt = tmp.ptr;
+        var pwp = w_post.ptr;
+        var pwn = w_next.ptr;
+        var pd = dst_f32.ptr;
+        var pq = dst_q8.ptr;
+        var pdim = dim;
+        var pe = eps;
+        var params = [_]?*anyopaque{ @ptrCast(&px), @ptrCast(&pt), @ptrCast(&pwp), @ptrCast(&pwn), @ptrCast(&pd), @ptrCast(&pq), @ptrCast(&pdim), @ptrCast(&pe) };
+        if (self.api.moduleLaunchKernel(self.kernels.post_norm_add_rmsnorm_q8, ntok, 1, 1, 32, 8, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
+    pub fn mmvqGateUpActQ8(
+        self: *const Device,
+        typ: GgmlType,
+        w_gate: GpuBuf,
+        w_up: GpuBuf,
+        x_q8: GpuBuf,
+        out_f32: GpuBuf,
+        out_q8: GpuBuf,
+        rows: u32,
+        cols: u32,
+        is_gelu: bool,
+    ) !void {
+        const k = switch (typ) {
+            .q4_k => self.kernels.mmvq_gate_up_act_q8_q4_k,
+            .q6_k => self.kernels.mmvq_gate_up_act_q8_q6_k,
+            .q8_0 => self.kernels.mmvq_gate_up_act_q8_q8_0,
+            .q4_0 => self.kernels.mmvq_gate_up_act_q8_q4_0,
+            else => return error.UnsupportedGpuType,
+        };
+        var pwg = w_gate.ptr;
+        var pwu = w_up.ptr;
+        var pxq = x_q8.ptr;
+        var pof = out_f32.ptr;
+        var poq = out_q8.ptr;
+        var pr = rows;
+        var pc = cols;
+        var pig: u32 = @intFromBool(is_gelu);
+        var params = [_]?*anyopaque{ @ptrCast(&pwg), @ptrCast(&pwu), @ptrCast(&pxq), @ptrCast(&pof), @ptrCast(&poq), @ptrCast(&pr), @ptrCast(&pc), @ptrCast(&pig) };
+        if (self.api.moduleLaunchKernel(k, rows / 32, 1, 1, 32, 8, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
     pub fn rmsnormHeads(self: *const Device, x: GpuBuf, w: ?GpuBuf, head_dim: u32, n_heads: u32, ntok: u32, eps: f32) !void {
         var px = x.ptr;
         var pw = if (w) |wb| wb.ptr else x.ptr;
@@ -704,6 +785,103 @@ pub const Device = struct {
             return error.HipLaunchFailed;
     }
 
+    pub fn qkvNormRopeKvStore(
+        self: *const Device,
+        q: GpuBuf,
+        k_in: GpuBuf,
+        v_in: GpuBuf,
+        q_norm: ?GpuBuf,
+        k_norm: ?GpuBuf,
+        inv_freq: GpuBuf,
+        k_cache: GpuBuf,
+        v_cache: GpuBuf,
+        slot_byte_off: usize,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        slot_max_pos: u32,
+        pos0: u32,
+        ntok: u32,
+        eps: f32,
+        neox: bool,
+        is_swa: bool,
+        has_kv: bool,
+        has_v_norm: bool,
+    ) !void {
+        var pq = q.ptr;
+        var pk = k_in.ptr;
+        var pv = v_in.ptr;
+        var pqn = if (q_norm) |b| b.ptr else q.ptr;
+        var pkn = if (k_norm) |b| b.ptr else k_in.ptr;
+        var pfr = inv_freq.ptr;
+        var pkc: ?*anyopaque = @ptrFromInt(@intFromPtr(k_cache.ptr.?) + slot_byte_off);
+        var pvc: ?*anyopaque = @ptrFromInt(@intFromPtr(v_cache.ptr.?) + slot_byte_off);
+        var pnh = n_heads;
+        var pnkv = n_kv;
+        var phd = head_dim;
+        var pmc = slot_max_pos;
+        var p0 = pos0;
+        var pe = eps;
+        var pnx: u32 = @intFromBool(neox);
+        var psw: u32 = @intFromBool(is_swa);
+        var phkv: u32 = @intFromBool(has_kv);
+        var phqn: u32 = @intFromBool(q_norm != null);
+        var phkn: u32 = @intFromBool(k_norm != null);
+        var phvn: u32 = @intFromBool(has_v_norm);
+        const gx: u32 = n_heads + (if (has_kv) n_kv else 0);
+        var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pk), @ptrCast(&pv), @ptrCast(&pqn), @ptrCast(&pkn), @ptrCast(&pfr), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&p0), @ptrCast(&pe), @ptrCast(&pnx), @ptrCast(&psw), @ptrCast(&phkv), @ptrCast(&phqn), @ptrCast(&phkn), @ptrCast(&phvn) };
+        if (self.api.moduleLaunchKernel(self.kernels.qkv_norm_rope_kv_store, gx, ntok, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
+    pub fn qkvNormRopeKvStorePos(
+        self: *const Device,
+        q: GpuBuf,
+        k_in: GpuBuf,
+        v_in: GpuBuf,
+        q_norm: ?GpuBuf,
+        k_norm: ?GpuBuf,
+        inv_freq: GpuBuf,
+        k_cache: GpuBuf,
+        v_cache: GpuBuf,
+        slot_byte_off: usize,
+        pos_buf: GpuBuf,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        slot_max_pos: u32,
+        eps: f32,
+        neox: bool,
+        is_swa: bool,
+        has_kv: bool,
+        has_v_norm: bool,
+    ) !void {
+        var pq = q.ptr;
+        var pk = k_in.ptr;
+        var pv = v_in.ptr;
+        var pqn = if (q_norm) |b| b.ptr else q.ptr;
+        var pkn = if (k_norm) |b| b.ptr else k_in.ptr;
+        var pfr = inv_freq.ptr;
+        var pkc: ?*anyopaque = @ptrFromInt(@intFromPtr(k_cache.ptr.?) + slot_byte_off);
+        var pvc: ?*anyopaque = @ptrFromInt(@intFromPtr(v_cache.ptr.?) + slot_byte_off);
+        var ppos = pos_buf.ptr;
+        var pnh = n_heads;
+        var pnkv = n_kv;
+        var phd = head_dim;
+        var pmc = slot_max_pos;
+        var pe = eps;
+        var pnx: u32 = @intFromBool(neox);
+        var psw: u32 = @intFromBool(is_swa);
+        var phkv: u32 = @intFromBool(has_kv);
+        var phqn: u32 = @intFromBool(q_norm != null);
+        var phkn: u32 = @intFromBool(k_norm != null);
+        var phvn: u32 = @intFromBool(has_v_norm);
+        const gx: u32 = n_heads + (if (has_kv) n_kv else 0);
+        var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pk), @ptrCast(&pv), @ptrCast(&pqn), @ptrCast(&pkn), @ptrCast(&pfr), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&ppos), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&pe), @ptrCast(&pnx), @ptrCast(&psw), @ptrCast(&phkv), @ptrCast(&phqn), @ptrCast(&phkn), @ptrCast(&phvn) };
+        if (self.api.moduleLaunchKernel(self.kernels.qkv_norm_rope_kv_store_pos, gx, 1, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
     pub fn prepareAttnSplitScratch(self: *Device, n_heads: u32, head_dim: u32, n_splits: u32) !void {
         const n_slots = @as(usize, n_splits) * @as(usize, n_heads);
         const po_bytes = n_slots * @as(usize, head_dim) * 4;
@@ -773,8 +951,20 @@ pub const Device = struct {
             var p_part_ml: ?*anyopaque = @ptrFromInt(@intFromPtr(self.attn_split_buf.ptr.?) + ml_off);
             var pns = n_splits;
             {
+                var split_k = self.kernels.attn_split_f16;
+                var gx: u32 = n_heads;
+                if (n_kv > 0 and n_heads % n_kv == 0) {
+                    const g = n_heads / n_kv;
+                    if (g >= 4 and head_dim <= 128) {
+                        split_k = self.kernels.attn_split_f16_g4_d128;
+                        gx = n_kv * ((g + 3) / 4);
+                    } else if (g >= 2 and head_dim <= 256) {
+                        split_k = self.kernels.attn_split_f16_g2_d256;
+                        gx = n_kv * ((g + 1) / 2);
+                    }
+                }
                 var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&p_part_o), @ptrCast(&p_part_ml), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&p0), @ptrCast(&pnt), @ptrCast(&pwin), @ptrCast(&psw), @ptrCast(&pns), @ptrCast(&psc) };
-                if (self.api.moduleLaunchKernel(self.kernels.attn_split_f16, n_heads, ntok, n_splits, 32, 4, 1, 0, self.stream, &params, null) != 0)
+                if (self.api.moduleLaunchKernel(split_k, gx, ntok, n_splits, 32, 4, 1, 0, self.stream, &params, null) != 0)
                     return error.HipLaunchFailed;
             }
             {
@@ -832,8 +1022,20 @@ pub const Device = struct {
             var pns = n_splits;
             var pnt: u32 = 1;
             {
+                var split_k = self.kernels.attn_split_f16_pos;
+                var gx: u32 = n_heads;
+                if (n_kv > 0 and n_heads % n_kv == 0) {
+                    const g = n_heads / n_kv;
+                    if (g >= 4 and head_dim <= 128) {
+                        split_k = self.kernels.attn_split_f16_g4_d128_pos;
+                        gx = n_kv * ((g + 3) / 4);
+                    } else if (g >= 2 and head_dim <= 256) {
+                        split_k = self.kernels.attn_split_f16_g2_d256_pos;
+                        gx = n_kv * ((g + 1) / 2);
+                    }
+                }
                 var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&p_part_o), @ptrCast(&p_part_ml), @ptrCast(&ppos), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&pwin), @ptrCast(&psw), @ptrCast(&pns), @ptrCast(&psc) };
-                if (self.api.moduleLaunchKernel(self.kernels.attn_split_f16_pos, n_heads, 1, n_splits, 32, 4, 1, 0, self.stream, &params, null) != 0)
+                if (self.api.moduleLaunchKernel(split_k, gx, 1, n_splits, 32, 4, 1, 0, self.stream, &params, null) != 0)
                     return error.HipLaunchFailed;
             }
             {
@@ -850,8 +1052,21 @@ pub const Device = struct {
             return error.HipLaunchFailed;
     }
 
-    fn pickDp4aKernel(self: *const Device, typ: GgmlType, cols: u32, ntok: u32) ?hipFunction_t {
+    inline fn useMmq128(typ: GgmlType, rows: u32, cols: u32, ntok: u32) bool {
+        return ntok >= 64 and rows >= 2048 and cols % 64 == 0 and (typ == .q4_k or typ == .q6_k or typ == .q8_0 or typ == .q4_0);
+    }
+
+    fn pickDp4aKernel(self: *const Device, typ: GgmlType, rows: u32, cols: u32, ntok: u32) ?hipFunction_t {
         if (!supportsCols(typ, cols)) return null;
+        if (useMmq128(typ, rows, cols, ntok)) {
+            return switch (typ) {
+                .q4_k => self.kernels.mmq128_q4_k,
+                .q6_k => self.kernels.mmq128_q6_k,
+                .q8_0 => self.kernels.mmq128_q8_0,
+                .q4_0 => self.kernels.mmq128_q4_0,
+                else => unreachable,
+            };
+        }
         const use_mmq = (ntok >= 12 and cols % 64 == 0);
         return switch (typ) {
             .q8_0 => if (use_mmq) self.kernels.mmq_q8_0 else if (ntok == 1) self.kernels.mmvq_q8_0_n1 else if (ntok <= 4) self.kernels.mmvq_q8_0_n4 else self.kernels.mmvq_q8_0_n8,
@@ -882,6 +1097,9 @@ pub const Device = struct {
     fn launchGrid(self: *const Device, k: hipFunction_t, params: *[9]?*anyopaque, typ: GgmlType, rows: u32, cols: u32, ntok: u32) !void {
         if (typ == .f32) {
             if (self.api.moduleLaunchKernel(k, (rows + 7) / 8, (ntok + 7) / 8, 1, 32, 8, 1, 0, self.stream, params, null) != 0)
+                return error.HipLaunchFailed;
+        } else if (useMmq128(typ, rows, cols, ntok)) {
+            if (self.api.moduleLaunchKernel(k, (rows + 127) / 128, (ntok + 63) / 64, 1, 16, 16, 1, 0, self.stream, params, null) != 0)
                 return error.HipLaunchFailed;
         } else if (ntok >= 12 and cols % 64 == 0) {
             if (self.api.moduleLaunchKernel(k, (rows + 63) / 64, (ntok + 63) / 64, 1, 16, 16, 1, 0, self.stream, params, null) != 0)
@@ -923,7 +1141,7 @@ pub const Device = struct {
             try self.launchGrid(k, &params, typ, rows, cols, ntok);
             return;
         }
-        const k = self.pickDp4aKernel(typ, cols, ntok) orelse return error.UnsupportedGpuType;
+        const k = self.pickDp4aKernel(typ, rows, cols, ntok) orelse return error.UnsupportedGpuType;
         var pw = w.ptr;
         var pqx = x_q8.ptr;
         var po = out.ptr;
@@ -953,7 +1171,7 @@ pub const Device = struct {
         if (self.pickFloatKernel(typ, cols, ntok) != null) {
             return self.matvecQ8(typ, w, x_f32, x_f32, out, rows, cols, ntok, out_stride, accumulate, scale);
         }
-        if (self.pickDp4aKernel(typ, cols, ntok) == null) return error.UnsupportedGpuType;
+        if (self.pickDp4aKernel(typ, rows, cols, ntok) == null) return error.UnsupportedGpuType;
         const need_q8 = @as(usize, ntok) * @as(usize, cols / 32) * 40;
         try self.ensureScratch(&self.q8_buf, need_q8);
         try self.quantizeQ8_1(x_f32, self.q8_buf, cols, ntok);

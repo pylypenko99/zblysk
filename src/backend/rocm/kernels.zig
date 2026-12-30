@@ -271,6 +271,66 @@ pub export fn rmsnorm_f32(
     }
 }
 
+/// Fused Gemma 3/4 sandwich residual: `x += rmsnorm(tmp) * w_post`, then `dst = rmsnorm(x) * w_next` (+ Q8_1).
+/// Grid: `(ntok, 1, 1)`, Block: `(32, 8, 1)`, requires `dim % 32 == 0`.
+pub export fn post_norm_add_rmsnorm_q8(
+    x: [*]addrspace(.global) f32,
+    tmp: [*]addrspace(.global) const f32,
+    w_post: [*]addrspace(.global) const f32,
+    w_next: [*]addrspace(.global) const f32,
+    dst_f32: [*]addrspace(.global) f32,
+    dst_q8: [*]addrspace(.global) Q8_1_Block,
+    dim: u32,
+    eps: f32,
+) callconv(.kernel) void {
+    const tok: usize = @workGroupId(0);
+    const lane: u32 = @intCast(@workItemId(0));
+    const wy: u32 = @intCast(@workItemId(1));
+    const tid: u32 = wy * 32 + lane;
+    const nb = dim / 32;
+    const base = tok * @as(usize, dim);
+    const q_base = tok * @as(usize, nb);
+
+    // Pass 1: RMSNorm factor of `tmp`
+    var ss_tmp: f32 = 0.0;
+    var i: u32 = tid;
+    while (i < dim) : (i += 256) {
+        const v = tmp[base + i];
+        ss_tmp += v * v;
+    }
+    const wss_tmp = waveReduceSum32(ss_tmp);
+    if (lane == 0) lds_rms8[wy] = wss_tmp;
+    barrier();
+    var tot_tmp: f32 = 0.0;
+    inline for (0..8) |k| tot_tmp += lds_rms8[k];
+    const inv_tmp = 1.0 / @sqrt(tot_tmp / @as(f32, @floatFromInt(dim)) + eps);
+
+    // Pass 2: Residual add `x += tmp * inv_tmp * w_post` and accumulate `ss_x`
+    var ss_x: f32 = 0.0;
+    var j: u32 = tid;
+    while (j < dim) : (j += 256) {
+        const xn = x[base + j] + tmp[base + j] * inv_tmp * w_post[j];
+        x[base + j] = xn;
+        ss_x += xn * xn;
+    }
+    const wss_x = waveReduceSum32(ss_x);
+    barrier(); // ensure all waves finished reading lds_rms8 from pass 1
+    if (lane == 0) lds_rms8[wy] = wss_x;
+    barrier();
+    var tot_x: f32 = 0.0;
+    inline for (0..8) |k| tot_x += lds_rms8[k];
+    const inv_x = 1.0 / @sqrt(tot_x / @as(f32, @floatFromInt(dim)) + eps);
+
+    // Pass 3: Next pre-norm + fused Q8_1 quantization
+    var b: u32 = wy;
+    while (b < nb) : (b += 8) {
+        const idx = @as(usize, b) * 32 + lane;
+        const nv = x[base + idx] * inv_x * w_next[idx];
+        dst_f32[base + idx] = nv;
+        storeQ8Block32(nv, lane, dst_q8, q_base + b);
+    }
+}
+
 /// Fused Gemma 3/4 sandwich post-norm + residual add: `x += rmsnorm(tmp, post_w)`.
 /// Grid: `(ntok, 1, 1)`, Block: `(32, 8, 1)`.
 pub export fn post_norm_add(
@@ -480,6 +540,200 @@ pub export fn kv_store_f16(k_in: [*]addrspace(.global) const f32, v_in: [*]addrs
 }
 pub export fn kv_store_f16_pos(k_in: [*]addrspace(.global) const f32, v_in: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) f16, v_cache: [*]addrspace(.global) f16, pos_ptr: [*]addrspace(.global) const u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, is_swa: u32) callconv(.kernel) void {
     kvStoreImpl(k_in, v_in, k_cache, v_cache, n_kv, head_dim, slot_max_pos, pos_ptr[0], is_swa);
+}
+
+/// Fused Q/K/V per-head RMSNorm + full-head RoPE + FP16 KV-cache store (5 kernels -> 1).
+/// Requires `head_dim <= 256`, `head_dim % 64 == 0`, `n_rot == head_dim`.
+/// Grid: `(n_heads + (if has_kv != 0 then n_kv else 0), ntok, 1)`, Block: `(32, 1, 1)`.
+inline fn qkvNormRopeKvImpl(
+    q: [*]addrspace(.global) f32,
+    k_in: [*]addrspace(.global) const f32,
+    v_in: [*]addrspace(.global) const f32,
+    q_norm: [*]addrspace(.global) const f32,
+    k_norm: [*]addrspace(.global) const f32,
+    inv_freq: [*]addrspace(.global) const f32,
+    k_cache: [*]addrspace(.global) f16,
+    v_cache: [*]addrspace(.global) f16,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    slot_max_pos: u32,
+    pos0: u32,
+    eps: f32,
+    neox: u32,
+    is_swa: u32,
+    has_kv: u32,
+    has_q_norm: u32,
+    has_k_norm: u32,
+    has_v_norm: u32,
+) void {
+    const wg0: u32 = @intCast(@workGroupId(0));
+    const t: usize = @workGroupId(1);
+    const lane: u32 = @intCast(@workItemId(0));
+    const half: u32 = head_dim / 2;
+    const n_iter: u32 = half / 32; // 1 (hd=64), 2 (hd=128), 4 (hd=256)
+    const p_abs: u32 = pos0 + @as(u32, @intCast(t));
+    const pos_f: f32 = @floatFromInt(p_abs);
+
+    if (wg0 < n_heads) {
+        const base = (t * @as(usize, n_heads) + @as(usize, wg0)) * @as(usize, head_dim);
+        var va: [4]f32 = undefined;
+        var vb: [4]f32 = undefined;
+        var ss: f32 = 0.0;
+        inline for (0..4) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_iter) {
+                const i = lane + k * 32;
+                const ia: usize = if (neox != 0) i else 2 * i;
+                const ib: usize = if (neox != 0) i + half else 2 * i + 1;
+                const a = q[base + ia];
+                const b = q[base + ib];
+                va[ku] = a;
+                vb[ku] = b;
+                ss += a * a + b * b;
+            }
+        }
+        var inv: f32 = 1.0;
+        if (has_q_norm != 0) {
+            const total = waveReduceSum32(ss);
+            inv = 1.0 / @sqrt(total / @as(f32, @floatFromInt(head_dim)) + eps);
+        }
+        inline for (0..4) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_iter) {
+                const i = lane + k * 32;
+                const ia: usize = if (neox != 0) i else 2 * i;
+                const ib: usize = if (neox != 0) i + half else 2 * i + 1;
+                const a = if (has_q_norm != 0) va[ku] * inv * q_norm[ia] else va[ku];
+                const b = if (has_q_norm != 0) vb[ku] * inv * q_norm[ib] else vb[ku];
+                const angle = pos_f * inv_freq[i];
+                const c = @cos(angle);
+                const s = @sin(angle);
+                q[base + ia] = a * c - b * s;
+                q[base + ib] = a * s + b * c;
+            }
+        }
+    } else if (has_kv != 0) {
+        const kh: u32 = wg0 - n_heads;
+        if (kh >= n_kv) return;
+        const src_base = (t * @as(usize, n_kv) + @as(usize, kh)) * @as(usize, head_dim);
+        const p_ring: u32 = if (is_swa != 0) (p_abs % slot_max_pos) else p_abs;
+        const dst_base = (@as(usize, kh) * @as(usize, slot_max_pos) + @as(usize, p_ring)) * @as(usize, head_dim);
+
+        // K: norm + RoPE + FP16 store directly into k_cache
+        var ka: [4]f32 = undefined;
+        var kb: [4]f32 = undefined;
+        var ssk: f32 = 0.0;
+        inline for (0..4) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_iter) {
+                const i = lane + k * 32;
+                const ia: usize = if (neox != 0) i else 2 * i;
+                const ib: usize = if (neox != 0) i + half else 2 * i + 1;
+                const a = k_in[src_base + ia];
+                const b = k_in[src_base + ib];
+                ka[ku] = a;
+                kb[ku] = b;
+                ssk += a * a + b * b;
+            }
+        }
+        var inv_k: f32 = 1.0;
+        if (has_k_norm != 0) {
+            const total = waveReduceSum32(ssk);
+            inv_k = 1.0 / @sqrt(total / @as(f32, @floatFromInt(head_dim)) + eps);
+        }
+        inline for (0..4) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_iter) {
+                const i = lane + k * 32;
+                const ia: usize = if (neox != 0) i else 2 * i;
+                const ib: usize = if (neox != 0) i + half else 2 * i + 1;
+                const a = if (has_k_norm != 0) ka[ku] * inv_k * k_norm[ia] else ka[ku];
+                const b = if (has_k_norm != 0) kb[ku] * inv_k * k_norm[ib] else kb[ku];
+                const angle = pos_f * inv_freq[i];
+                const c = @cos(angle);
+                const s = @sin(angle);
+                k_cache[dst_base + ia] = @floatCast(a * c - b * s);
+                k_cache[dst_base + ib] = @floatCast(a * s + b * c);
+            }
+        }
+
+        // V: optional weightless RMSNorm + FP16 store directly into v_cache
+        const n_v: u32 = head_dim / 32;
+        var vv: [8]f32 = undefined;
+        var ssv: f32 = 0.0;
+        inline for (0..8) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_v) {
+                const d = lane + k * 32;
+                const val = v_in[src_base + d];
+                vv[ku] = val;
+                ssv += val * val;
+            }
+        }
+        var inv_v: f32 = 1.0;
+        if (has_v_norm != 0) {
+            const total = waveReduceSum32(ssv);
+            inv_v = 1.0 / @sqrt(total / @as(f32, @floatFromInt(head_dim)) + eps);
+        }
+        inline for (0..8) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_v) {
+                const d = lane + k * 32;
+                v_cache[dst_base + d] = @floatCast(if (has_v_norm != 0) vv[ku] * inv_v else vv[ku]);
+            }
+        }
+    }
+}
+
+pub export fn qkv_norm_rope_kv_store(
+    q: [*]addrspace(.global) f32,
+    k_in: [*]addrspace(.global) const f32,
+    v_in: [*]addrspace(.global) const f32,
+    q_norm: [*]addrspace(.global) const f32,
+    k_norm: [*]addrspace(.global) const f32,
+    inv_freq: [*]addrspace(.global) const f32,
+    k_cache: [*]addrspace(.global) f16,
+    v_cache: [*]addrspace(.global) f16,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    slot_max_pos: u32,
+    pos0: u32,
+    eps: f32,
+    neox: u32,
+    is_swa: u32,
+    has_kv: u32,
+    has_q_norm: u32,
+    has_k_norm: u32,
+    has_v_norm: u32,
+) callconv(.kernel) void {
+    qkvNormRopeKvImpl(q, k_in, v_in, q_norm, k_norm, inv_freq, k_cache, v_cache, n_heads, n_kv, head_dim, slot_max_pos, pos0, eps, neox, is_swa, has_kv, has_q_norm, has_k_norm, has_v_norm);
+}
+
+pub export fn qkv_norm_rope_kv_store_pos(
+    q: [*]addrspace(.global) f32,
+    k_in: [*]addrspace(.global) const f32,
+    v_in: [*]addrspace(.global) const f32,
+    q_norm: [*]addrspace(.global) const f32,
+    k_norm: [*]addrspace(.global) const f32,
+    inv_freq: [*]addrspace(.global) const f32,
+    k_cache: [*]addrspace(.global) f16,
+    v_cache: [*]addrspace(.global) f16,
+    pos_ptr: [*]addrspace(.global) const u32,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    slot_max_pos: u32,
+    eps: f32,
+    neox: u32,
+    is_swa: u32,
+    has_kv: u32,
+    has_q_norm: u32,
+    has_k_norm: u32,
+    has_v_norm: u32,
+) callconv(.kernel) void {
+    qkvNormRopeKvImpl(q, k_in, v_in, q_norm, k_norm, inv_freq, k_cache, v_cache, n_heads, n_kv, head_dim, slot_max_pos, pos_ptr[0], eps, neox, is_swa, has_kv, has_q_norm, has_k_norm, has_v_norm);
 }
 
 var lds_attn_m: [4]f32 addrspace(.shared) = undefined;
@@ -908,6 +1162,188 @@ pub export fn attn_split_f16(q: [*]addrspace(.global) const f32, k_cache: [*]add
 }
 pub export fn attn_split_f16_pos(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const f16, v_cache: [*]addrspace(.global) const f16, part_o: [*]addrspace(.global) f32, part_ml: [*]addrspace(.global) f32, pos_ptr: [*]addrspace(.global) const u32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, swa_window: u32, is_swa: u32, n_splits: u32, scale: f32) callconv(.kernel) void {
     attnSplitF16Impl(q, k_cache, v_cache, part_o, part_ml, n_heads, n_kv, head_dim, slot_max_pos, pos_ptr[0], 1, swa_window, is_swa, n_splits, scale);
+}
+
+/// GQA-grouped Split-KV decode: loads each K/V row ONCE for `G_BLK` query heads sharing the same KV head.
+/// Grid: `(n_kv * ((g + G_BLK - 1) / G_BLK), ntok, n_splits)`, Block: `(32, 4, 1)`.
+inline fn attnSplitGqaImpl(
+    comptime G_BLK: u32,
+    comptime MAX_HD: u32,
+    q: [*]addrspace(.global) const f32,
+    k_cache: [*]addrspace(.global) const f16,
+    v_cache: [*]addrspace(.global) const f16,
+    part_o: [*]addrspace(.global) f32,
+    part_ml: [*]addrspace(.global) f32,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    slot_max_pos: u32,
+    pos0: u32,
+    ntok: u32,
+    swa_window: u32,
+    is_swa: u32,
+    n_splits: u32,
+    scale: f32,
+) void {
+    const Q_P: usize = MAX_HD / 64;
+    const wg0: u32 = @intCast(@workGroupId(0));
+    const t: u32 = @intCast(@workGroupId(1));
+    const s: u32 = @intCast(@workGroupId(2));
+    const lane: u32 = @intCast(@workItemId(0));
+    const wy: u32 = @intCast(@workItemId(1));
+    const g: u32 = n_heads / n_kv;
+    const g_tiles: u32 = (g + G_BLK - 1) / G_BLK;
+    const kh: u32 = wg0 / g_tiles;
+    const g_base: u32 = (wg0 % g_tiles) * G_BLK;
+    const pairs = head_dim / 2;
+    const kv_base = @as(usize, kh) * @as(usize, slot_max_pos) * @as(usize, pairs);
+    const k_u32: [*]addrspace(.global) const u32 = @ptrCast(@alignCast(k_cache));
+    const v_u32: [*]addrspace(.global) const u32 = @ptrCast(@alignCast(v_cache));
+
+    const np: u32 = pos0 + t + 1;
+    const lo: u32 = if (swa_window > 0 and np > swa_window) np - swa_window else 0;
+    const total = np - lo;
+    const chunk = (total + n_splits - 1) / n_splits;
+    const s_lo = lo + s * chunk;
+    const s_hi = if (s_lo + chunk < np) s_lo + chunk else np;
+
+    if (s_lo >= np) {
+        if (wy == 0 and lane == 0) {
+            inline for (0..G_BLK) |gi| {
+                const gl = g_base + @as(u32, gi);
+                if (gl < g) {
+                    const h = kh * g + gl;
+                    const slot_idx = (@as(usize, s) * @as(usize, ntok) + @as(usize, t)) * @as(usize, n_heads) + @as(usize, h);
+                    part_ml[slot_idx * 2] = -3.402823466e+38;
+                    part_ml[slot_idx * 2 + 1] = 0.0;
+                }
+            }
+        }
+        return;
+    }
+
+    var q_h2: [G_BLK][Q_P]@Vector(2, f16) = @splat(@splat(.{ 0, 0 }));
+    var o_reg: [G_BLK][Q_P * 2]f32 = @splat(@splat(0.0));
+    var m_val: [G_BLK]f32 = @splat(-3.402823466e+38);
+    var l_val: [G_BLK]f32 = @splat(0.0);
+
+    inline for (0..G_BLK) |gi| {
+        const gl = g_base + @as(u32, gi);
+        if (gl < g) {
+            const h = kh * g + gl;
+            const q_base = (@as(usize, t) * @as(usize, n_heads) + @as(usize, h)) * @as(usize, head_dim);
+            inline for (0..Q_P) |i| {
+                const d2 = lane + @as(u32, i) * 32;
+                if (d2 < pairs) {
+                    const d = d2 * 2;
+                    q_h2[gi][i] = packF16x2(q[q_base + d], q[q_base + d + 1]);
+                }
+            }
+        }
+    }
+
+    var p: u32 = s_lo + wy;
+    while (p < s_hi) : (p += 4) {
+        const pr: u32 = if (is_swa != 0) (p % slot_max_pos) else p;
+        const row2 = kv_base + @as(usize, pr) * @as(usize, pairs);
+        var kh2: [Q_P]@Vector(2, f16) = undefined;
+        var vh2: [Q_P]@Vector(2, f16) = undefined;
+        inline for (0..Q_P) |i| {
+            const d2 = lane + @as(u32, i) * 32;
+            if (d2 < pairs) {
+                kh2[i] = u32ToF16x2(k_u32[row2 + d2]);
+                vh2[i] = u32ToF16x2(v_u32[row2 + d2]);
+            } else {
+                kh2[i] = .{ 0, 0 };
+                vh2[i] = .{ 0, 0 };
+            }
+        }
+        inline for (0..G_BLK) |gi| {
+            if (g_base + @as(u32, gi) < g) {
+                var dot_part: f32 = 0.0;
+                inline for (0..Q_P) |i| dot_part = fdot2(q_h2[gi][i], kh2[i], dot_part);
+                const score = waveReduceSum32(dot_part) * scale;
+                const m_new = if (score > m_val[gi]) score else m_val[gi];
+                const corr = @exp(m_val[gi] - m_new);
+                const w_p = @exp(score - m_new);
+                l_val[gi] = l_val[gi] * corr + w_p;
+                m_val[gi] = m_new;
+                inline for (0..Q_P) |i| {
+                    o_reg[gi][i * 2] = o_reg[gi][i * 2] * corr + w_p * @as(f32, @floatCast(vh2[i][0]));
+                    o_reg[gi][i * 2 + 1] = o_reg[gi][i * 2 + 1] * corr + w_p * @as(f32, @floatCast(vh2[i][1]));
+                }
+            }
+        }
+    }
+
+    inline for (0..G_BLK) |gi| {
+        const gl = g_base + @as(u32, gi);
+        if (gl < g) {
+            if (lane == 0) {
+                lds_attn_m[wy] = m_val[gi];
+                lds_attn_l[wy] = l_val[gi];
+            }
+            inline for (0..Q_P) |i| {
+                const d2 = lane + @as(u32, i) * 32;
+                if (d2 < pairs) {
+                    const d = d2 * 2;
+                    lds_attn_o_w[@as(usize, wy) * @as(usize, MAX_HD) + d] = o_reg[gi][i * 2];
+                    lds_attn_o_w[@as(usize, wy) * @as(usize, MAX_HD) + d + 1] = o_reg[gi][i * 2 + 1];
+                }
+            }
+            barrier();
+
+            if (wy == 0) {
+                const h = kh * g + gl;
+                const slot_idx = (@as(usize, s) * @as(usize, ntok) + @as(usize, t)) * @as(usize, n_heads) + @as(usize, h);
+                var m_all: f32 = lds_attn_m[0];
+                if (lds_attn_m[1] > m_all) m_all = lds_attn_m[1];
+                if (lds_attn_m[2] > m_all) m_all = lds_attn_m[2];
+                if (lds_attn_m[3] > m_all) m_all = lds_attn_m[3];
+                var c_w: [4]f32 = undefined;
+                var l_all: f32 = 0.0;
+                inline for (0..4) |w| {
+                    const lw = lds_attn_l[w];
+                    if (lw > 0.0) {
+                        c_w[w] = @exp(lds_attn_m[w] - m_all);
+                        l_all += lw * c_w[w];
+                    } else c_w[w] = 0.0;
+                }
+                if (lane == 0) {
+                    part_ml[slot_idx * 2] = m_all;
+                    part_ml[slot_idx * 2 + 1] = l_all;
+                }
+                const po_base = slot_idx * @as(usize, head_dim);
+                inline for (0..Q_P) |i| {
+                    const d2 = lane + @as(u32, i) * 32;
+                    if (d2 < pairs) {
+                        const d = d2 * 2;
+                        inline for (0..2) |j| {
+                            const dd = d + j;
+                            part_o[po_base + dd] = lds_attn_o_w[0 * @as(usize, MAX_HD) + dd] * c_w[0] +
+                                lds_attn_o_w[1 * @as(usize, MAX_HD) + dd] * c_w[1] +
+                                lds_attn_o_w[2 * @as(usize, MAX_HD) + dd] * c_w[2] +
+                                lds_attn_o_w[3 * @as(usize, MAX_HD) + dd] * c_w[3];
+                        }
+                    }
+                }
+            }
+            if (gi + 1 < G_BLK) barrier();
+        }
+    }
+}
+
+pub export fn attn_split_f16_g2_d256(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const f16, v_cache: [*]addrspace(.global) const f16, part_o: [*]addrspace(.global) f32, part_ml: [*]addrspace(.global) f32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, pos0: u32, ntok: u32, swa_window: u32, is_swa: u32, n_splits: u32, scale: f32) callconv(.kernel) void {
+    attnSplitGqaImpl(2, 256, q, k_cache, v_cache, part_o, part_ml, n_heads, n_kv, head_dim, slot_max_pos, pos0, ntok, swa_window, is_swa, n_splits, scale);
+}
+pub export fn attn_split_f16_g2_d256_pos(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const f16, v_cache: [*]addrspace(.global) const f16, part_o: [*]addrspace(.global) f32, part_ml: [*]addrspace(.global) f32, pos_ptr: [*]addrspace(.global) const u32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, swa_window: u32, is_swa: u32, n_splits: u32, scale: f32) callconv(.kernel) void {
+    attnSplitGqaImpl(2, 256, q, k_cache, v_cache, part_o, part_ml, n_heads, n_kv, head_dim, slot_max_pos, pos_ptr[0], 1, swa_window, is_swa, n_splits, scale);
+}
+pub export fn attn_split_f16_g4_d128(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const f16, v_cache: [*]addrspace(.global) const f16, part_o: [*]addrspace(.global) f32, part_ml: [*]addrspace(.global) f32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, pos0: u32, ntok: u32, swa_window: u32, is_swa: u32, n_splits: u32, scale: f32) callconv(.kernel) void {
+    attnSplitGqaImpl(4, 128, q, k_cache, v_cache, part_o, part_ml, n_heads, n_kv, head_dim, slot_max_pos, pos0, ntok, swa_window, is_swa, n_splits, scale);
+}
+pub export fn attn_split_f16_g4_d128_pos(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const f16, v_cache: [*]addrspace(.global) const f16, part_o: [*]addrspace(.global) f32, part_ml: [*]addrspace(.global) f32, pos_ptr: [*]addrspace(.global) const u32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, swa_window: u32, is_swa: u32, n_splits: u32, scale: f32) callconv(.kernel) void {
+    attnSplitGqaImpl(4, 128, q, k_cache, v_cache, part_o, part_ml, n_heads, n_kv, head_dim, slot_max_pos, pos_ptr[0], 1, swa_window, is_swa, n_splits, scale);
 }
 
 pub export fn attn_split_join(
@@ -2203,6 +2639,255 @@ pub export fn mmq_q6_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.glob
 pub export fn mmq_iq4_xs(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.iq4_xs, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
 
 // ---------------------------------------------------------------------------
+// Wide 128x64x64 Single-Buffered DP4A MMQ (halves X activation traffic vs 64x64)
+
+var lds_m128_wq: [16 * 128]u32 addrspace(.shared) = undefined;
+var lds_m128_wd: [2 * 128]f32 addrspace(.shared) = undefined;
+var lds_m128_wm: [2 * 128]f32 addrspace(.shared) = undefined;
+var lds_m128_xq: [16 * 64]u32 addrspace(.shared) = undefined;
+var lds_m128_xd: [2 * 64]f32 addrspace(.shared) = undefined;
+var lds_m128_xs: [2 * 64]f32 addrspace(.shared) = undefined;
+
+const Mmq128Kind = enum { q4_k, q6_k, q8_0, q4_0 };
+
+inline fn mmq128Impl(
+    comptime kind: Mmq128Kind,
+    w_bytes: [*]addrspace(.global) const u8,
+    qx: [*]addrspace(.global) const Q8_1_Block,
+    out: [*]addrspace(.global) f32,
+    rows: u32,
+    cols: u32,
+    ntok: u32,
+    out_stride: u32,
+    accumulate: u32,
+    scale: f32,
+) void {
+    @setEvalBranchQuota(10000);
+    const tx: u32 = @intCast(@workItemId(0));
+    const ty: u32 = @intCast(@workItemId(1));
+    const tid: u32 = ty * 16 + tx;
+    const r0: u32 = @intCast(@workGroupId(0) * 128);
+    const t0: u32 = @intCast(@workGroupId(1) * 64);
+    const nb_q8 = cols / 32;
+    const nb_k = cols / 256;
+    const nb64 = cols / 64;
+    const row_bytes: usize = switch (kind) {
+        .q8_0 => @as(usize, nb_q8) * 34,
+        .q4_0 => @as(usize, nb_q8) * 18,
+        .q4_k => @as(usize, nb_k) * 144,
+        .q6_k => @as(usize, nb_k) * 210,
+    };
+
+    var acc: [2][4][4]f32 = @splat(@splat(@splat(0.0)));
+    const load_idx: usize = tid & 63;
+    const load_q: usize = tid >> 6;
+    const k0: usize = load_q * 2;
+
+    var b64: u32 = 0;
+    while (b64 < nb64) : (b64 += 1) {
+        const b32_0 = b64 * 2;
+        inline for (0..2) |rh| {
+            const dst_r: usize = rh * 64 + load_idx;
+            const wr = r0 + @as(u32, @intCast(dst_r));
+            if (wr < rows) {
+                const w_row = w_bytes + @as(usize, wr) * row_bytes;
+                switch (kind) {
+                    .q8_0 => inline for (0..2) |p| {
+                        const blk = w_row + @as(usize, b32_0 + p) * 34;
+                        inline for (0..2) |k| lds_m128_wq[(p * 8 + k0 + k) * 128 + dst_r] = loadU32A2(blk, 2 + (k0 + k) * 4);
+                        if (load_q == 0) {
+                            lds_m128_wd[p * 128 + dst_r] = f16ToF32(loadU16A2(blk, 0));
+                            lds_m128_wm[p * 128 + dst_r] = 0.0;
+                        }
+                    },
+                    .q4_0 => inline for (0..2) |p| {
+                        const blk = w_row + @as(usize, b32_0 + p) * 18;
+                        const w = loadU32A2(blk, 2 + load_q * 4);
+                        lds_m128_wq[(p * 8 + load_q) * 128 + dst_r] = w & 0x0F0F0F0F;
+                        lds_m128_wq[(p * 8 + 4 + load_q) * 128 + dst_r] = (w >> 4) & 0x0F0F0F0F;
+                        if (load_q == 0) {
+                            const d = f16ToF32(loadU16A2(blk, 0));
+                            lds_m128_wd[p * 128 + dst_r] = d;
+                            lds_m128_wm[p * 128 + dst_r] = 8.0 * d;
+                        }
+                    },
+                    .q4_k => {
+                        const b = b64 >> 2;
+                        const chunk = b64 & 3;
+                        const blk = w_row + @as(usize, b) * 144;
+                        const wv = loadU32x2A4(blk + 16 + @as(usize, chunk) * 32 + k0 * 4, 0);
+                        inline for (0..2) |k| {
+                            lds_m128_wq[(k0 + k) * 128 + dst_r] = wv[k] & 0x0F0F0F0F;
+                            lds_m128_wq[(8 + k0 + k) * 128 + dst_r] = (wv[k] >> 4) & 0x0F0F0F0F;
+                        }
+                        if (load_q == 0) {
+                            const dm = loadU32A4(blk, 0);
+                            const d = f16ToF32(@truncate(dm));
+                            const dmin = f16ToF32(@truncate(dm >> 16));
+                            const sm = scaleMinK4PairA2(blk + 4, chunk);
+                            lds_m128_wd[0 * 128 + dst_r] = d * @as(f32, @floatFromInt(sm.sc0));
+                            lds_m128_wd[1 * 128 + dst_r] = d * @as(f32, @floatFromInt(sm.sc1));
+                            lds_m128_wm[0 * 128 + dst_r] = dmin * @as(f32, @floatFromInt(sm.mn0));
+                            lds_m128_wm[1 * 128 + dst_r] = dmin * @as(f32, @floatFromInt(sm.mn1));
+                        }
+                    },
+                    .q6_k => {
+                        const b = b64 >> 2;
+                        const blk = w_row + @as(usize, b) * 210;
+                        const half = (b64 >> 1) & 1;
+                        const m0 = (b64 & 1) * 2;
+                        inline for (0..2) |p| {
+                            const m = m0 + p;
+                            const ql = blk + @as(usize, half) * 64 + (if (m == 1 or m == 3) @as(usize, 32) else 0) + k0 * 4;
+                            const qh = blk + 128 + @as(usize, half) * 32 + k0 * 4;
+                            const msh: u5 = @intCast(m * 2);
+                            inline for (0..2) |k| {
+                                const wl = loadU32A2(ql, k * 4);
+                                const nib = if (m < 2) (wl & 0x0F0F0F0F) else ((wl >> 4) & 0x0F0F0F0F);
+                                const hb = ((loadU32A2(qh, k * 4) >> msh) & 0x03030303) << 4;
+                                lds_m128_wq[(p * 8 + k0 + k) * 128 + dst_r] = sub32Bytes(nib | hb);
+                            }
+                        }
+                        if (load_q == 0) {
+                            const d = f16ToF32(loadU16A2(blk, 208));
+                            inline for (0..2) |p| {
+                                const sc_pair = loadU16A2(blk, 192 + @as(usize, half) * 8 + @as(usize, m0 + p) * 2);
+                                const s0: i8 = @bitCast(@as(u8, @truncate(sc_pair)));
+                                const s1: i8 = @bitCast(@as(u8, @truncate(sc_pair >> 8)));
+                                lds_m128_wd[p * 128 + dst_r] = d * @as(f32, @floatFromInt(s0));
+                                lds_m128_wm[p * 128 + dst_r] = d * @as(f32, @floatFromInt(s1));
+                            }
+                        }
+                    },
+                }
+            } else {
+                inline for (0..2) |p| {
+                    inline for (0..2) |k| lds_m128_wq[(p * 8 + k0 + k) * 128 + dst_r] = 0;
+                    if (load_q == 0) {
+                        lds_m128_wd[p * 128 + dst_r] = 0.0;
+                        lds_m128_wm[p * 128 + dst_r] = 0.0;
+                    }
+                }
+            }
+        }
+
+        const wt = t0 + @as(u32, @intCast(load_idx));
+        if (wt < ntok) {
+            inline for (0..2) |p| {
+                const xb = &qx[@as(usize, wt) * @as(usize, nb_q8) + b32_0 + p];
+                inline for (0..2) |k| lds_m128_xq[(p * 8 + k0 + k) * 64 + load_idx] = xb.q[k0 + k];
+                if (load_q == 0) {
+                    lds_m128_xd[p * 64 + load_idx] = xb.d;
+                    lds_m128_xs[p * 64 + load_idx] = xb.s;
+                }
+            }
+        } else {
+            inline for (0..2) |p| {
+                inline for (0..2) |k| lds_m128_xq[(p * 8 + k0 + k) * 64 + load_idx] = 0;
+                if (load_q == 0) {
+                    lds_m128_xd[p * 64 + load_idx] = 0.0;
+                    lds_m128_xs[p * 64 + load_idx] = 0.0;
+                }
+            }
+        }
+        barrier();
+
+        inline for (0..2) |p| {
+            if (kind == .q6_k) {
+                var isum: [4][4]i32 = undefined;
+                inline for (0..2) |rh| {
+                    isum = @splat(@splat(0));
+                    inline for (0..4) |k| {
+                        var wv: [4]u32 = undefined;
+                        var xv: [4]u32 = undefined;
+                        inline for (0..4) |i| {
+                            wv[i] = lds_m128_wq[(p * 8 + k) * 128 + rh * 64 + ty + i * 16];
+                            xv[i] = lds_m128_xq[(p * 8 + k) * 64 + tx + i * 16];
+                        }
+                        inline for (0..4) |rr| {
+                            inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
+                        }
+                    }
+                    inline for (0..4) |rr| {
+                        const wd0 = lds_m128_wd[p * 128 + rh * 64 + ty + rr * 16];
+                        inline for (0..4) |tt| {
+                            const xd = lds_m128_xd[p * 64 + tx + tt * 16];
+                            acc[rh][rr][tt] += (wd0 * xd) * @as(f32, @floatFromInt(isum[rr][tt]));
+                        }
+                    }
+                    isum = @splat(@splat(0));
+                    inline for (4..8) |k| {
+                        var wv: [4]u32 = undefined;
+                        var xv: [4]u32 = undefined;
+                        inline for (0..4) |i| {
+                            wv[i] = lds_m128_wq[(p * 8 + k) * 128 + rh * 64 + ty + i * 16];
+                            xv[i] = lds_m128_xq[(p * 8 + k) * 64 + tx + i * 16];
+                        }
+                        inline for (0..4) |rr| {
+                            inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
+                        }
+                    }
+                    inline for (0..4) |rr| {
+                        const wd1 = lds_m128_wm[p * 128 + rh * 64 + ty + rr * 16];
+                        inline for (0..4) |tt| {
+                            const xd = lds_m128_xd[p * 64 + tx + tt * 16];
+                            acc[rh][rr][tt] += (wd1 * xd) * @as(f32, @floatFromInt(isum[rr][tt]));
+                        }
+                    }
+                }
+            } else {
+                var isum: [4][4]i32 = undefined;
+                inline for (0..2) |rh| {
+                    isum = @splat(@splat(0));
+                    inline for (0..8) |k| {
+                        var wv: [4]u32 = undefined;
+                        var xv: [4]u32 = undefined;
+                        inline for (0..4) |i| {
+                            wv[i] = lds_m128_wq[(p * 8 + k) * 128 + rh * 64 + ty + i * 16];
+                            xv[i] = lds_m128_xq[(p * 8 + k) * 64 + tx + i * 16];
+                        }
+                        inline for (0..4) |rr| {
+                            inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
+                        }
+                    }
+                    inline for (0..4) |rr| {
+                        const wd = lds_m128_wd[p * 128 + rh * 64 + ty + rr * 16];
+                        const wm = lds_m128_wm[p * 128 + rh * 64 + ty + rr * 16];
+                        inline for (0..4) |tt| {
+                            const xd = lds_m128_xd[p * 64 + tx + tt * 16];
+                            const xs = lds_m128_xs[p * 64 + tx + tt * 16];
+                            if (kind == .q4_k or kind == .q4_0) {
+                                acc[rh][rr][tt] += (wd * xd) * @as(f32, @floatFromInt(isum[rr][tt])) - wm * xs;
+                            } else {
+                                acc[rh][rr][tt] += (wd * xd) * @as(f32, @floatFromInt(isum[rr][tt]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    inline for (0..2) |rh| {
+        inline for (0..4) |rr| {
+            const r = r0 + @as(u32, rh) * 64 + ty + @as(u32, rr) * 16;
+            if (r < rows) {
+                inline for (0..4) |tt| {
+                    const t = t0 + tx + @as(u32, tt) * 16;
+                    if (t < ntok) storeResult(out, @as(usize, t) * @as(usize, out_stride) + r, acc[rh][rr][tt], accumulate, scale);
+                }
+            }
+        }
+    }
+}
+
+pub export fn mmq128_q4_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q4_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
+pub export fn mmq128_q6_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q6_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
+pub export fn mmq128_q8_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q8_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
+pub export fn mmq128_q4_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q4_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
+
+// ---------------------------------------------------------------------------
 // Two-stage GPU argmax (zero-copy greedy decode, tie prefers smaller index)
 
 var lds_am_v: [8]f32 addrspace(.shared) = undefined;
@@ -2298,4 +2983,241 @@ pub export fn argmax_stage2(
         const br = waveReduceArgmax32(lv, li);
         if (lane == 0) out_tok[0] = br.i;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fused Single-Token Decode FFN: Gate + Up + SiLU/GeGLU + Q8_1 (3 kernels -> 1)
+
+var lds_gu32: [32]f32 addrspace(.shared) = undefined;
+
+const GateUpKind = enum { q4_k, q6_k, q8_0, q4_0 };
+
+inline fn mmvqGateUpActQ8Impl(
+    comptime kind: GateUpKind,
+    w_gate: [*]addrspace(.global) const u8,
+    w_up: [*]addrspace(.global) const u8,
+    qx: [*]addrspace(.global) const Q8_1_Block,
+    out_f32: [*]addrspace(.global) f32,
+    out_q8: [*]addrspace(.global) Q8_1_Block,
+    rows: u32,
+    cols: u32,
+    is_gelu: u32,
+) void {
+    const lane: u32 = @intCast(@workItemId(0));
+    const wy: u32 = @intCast(@workItemId(1));
+    const blk_id: u32 = @intCast(@workGroupId(0));
+    const r_base: u32 = blk_id * 32;
+    if (r_base >= rows) return;
+
+    const nb_q8 = cols / 32;
+    const nb_k = cols / 256;
+    const row_bytes: usize = switch (kind) {
+        .q4_k => @as(usize, nb_k) * 144,
+        .q6_k => @as(usize, nb_k) * 210,
+        .q8_0 => @as(usize, nb_q8) * 34,
+        .q4_0 => @as(usize, nb_q8) * 18,
+    };
+
+    inline for (0..4) |ri| {
+        const r = r_base + wy * 4 + @as(u32, ri);
+        var acc_g: f32 = 0.0;
+        var acc_u: f32 = 0.0;
+        if (r < rows) {
+            const wg_row = w_gate + @as(usize, r) * row_bytes;
+            const wu_row = w_up + @as(usize, r) * row_bytes;
+            switch (kind) {
+                .q4_k => {
+                    const total_q = nb_k * 16;
+                    var qi: u32 = lane;
+                    while (qi < total_q) : (qi += 32) {
+                        const b = qi >> 4;
+                        const chq = qi & 15;
+                        const chunk = chq >> 2;
+                        const qpart = chq & 3;
+                        const k0: usize = @as(usize, qpart) * 2;
+                        const sb_base = @as(usize, b) * 8 + @as(usize, chunk) * 2;
+                        const xb0 = &qx[sb_base];
+                        const xb1 = &qx[sb_base + 1];
+                        const x00 = xb0.q[k0];
+                        const x01 = xb0.q[k0 + 1];
+                        const x10 = xb1.q[k0];
+                        const x11 = xb1.q[k0 + 1];
+                        const xd0 = xb0.d;
+                        const xd1 = xb1.d;
+                        const xs0 = xb0.s;
+                        const xs1 = xb1.s;
+
+                        // Gate
+                        {
+                            const bl = wg_row + @as(usize, b) * 144;
+                            const dm = loadU32A4(bl, 0);
+                            const d = f16ToF32(@truncate(dm));
+                            const dmin = if (qpart == 0) f16ToF32(@truncate(dm >> 16)) else 0.0;
+                            const sm = scaleMinK4PairA2(bl + 4, chunk);
+                            const wv = loadU32x2A4(bl + 16 + @as(usize, chunk) * 32 + k0 * 4, 0);
+                            const is0 = sdot4(wv[1] & 0x0F0F0F0F, x01, sdot4(wv[0] & 0x0F0F0F0F, x00, 0));
+                            const is1 = sdot4((wv[1] >> 4) & 0x0F0F0F0F, x11, sdot4((wv[0] >> 4) & 0x0F0F0F0F, x10, 0));
+                            acc_g += (d * @as(f32, @floatFromInt(sm.sc0)) * xd0) * @as(f32, @floatFromInt(is0)) +
+                                (d * @as(f32, @floatFromInt(sm.sc1)) * xd1) * @as(f32, @floatFromInt(is1)) -
+                                dmin * @as(f32, @floatFromInt(sm.mn0)) * xs0 -
+                                dmin * @as(f32, @floatFromInt(sm.mn1)) * xs1;
+                        }
+                        // Up
+                        {
+                            const bl = wu_row + @as(usize, b) * 144;
+                            const dm = loadU32A4(bl, 0);
+                            const d = f16ToF32(@truncate(dm));
+                            const dmin = if (qpart == 0) f16ToF32(@truncate(dm >> 16)) else 0.0;
+                            const sm = scaleMinK4PairA2(bl + 4, chunk);
+                            const wv = loadU32x2A4(bl + 16 + @as(usize, chunk) * 32 + k0 * 4, 0);
+                            const is0 = sdot4(wv[1] & 0x0F0F0F0F, x01, sdot4(wv[0] & 0x0F0F0F0F, x00, 0));
+                            const is1 = sdot4((wv[1] >> 4) & 0x0F0F0F0F, x11, sdot4((wv[0] >> 4) & 0x0F0F0F0F, x10, 0));
+                            acc_u += (d * @as(f32, @floatFromInt(sm.sc0)) * xd0) * @as(f32, @floatFromInt(is0)) +
+                                (d * @as(f32, @floatFromInt(sm.sc1)) * xd1) * @as(f32, @floatFromInt(is1)) -
+                                dmin * @as(f32, @floatFromInt(sm.mn0)) * xs0 -
+                                dmin * @as(f32, @floatFromInt(sm.mn1)) * xs1;
+                        }
+                    }
+                },
+                .q6_k => {
+                    const total_c = nb_k * 32;
+                    var ci: u32 = lane;
+                    while (ci < total_c) : (ci += 32) {
+                        const g = ci >> 1;
+                        const sub8: usize = @as(usize, ci & 1) * 8;
+                        const b = g / 16;
+                        const g_in = g % 16;
+                        const half = g_in / 8;
+                        const m = (g_in % 8) / 2;
+                        const off16: usize = @as(usize, g_in & 1) * 16;
+                        const msh: u5 = @intCast(m * 2);
+                        const k0: usize = @as(usize, g_in & 1) * 4 + @as(usize, ci & 1) * 2;
+                        const xb = &qx[@as(usize, b) * 8 + @as(usize, half) * 4 + m];
+                        const x0 = xb.q[k0];
+                        const x1 = xb.q[k0 + 1];
+                        const xd = xb.d;
+
+                        // Gate
+                        {
+                            const bl = wg_row + @as(usize, b) * 210;
+                            const d = f16ToF32(loadU16A2(bl, 208));
+                            const sc_pair = loadU16A2(bl, 192 + @as(usize, g_in & ~@as(u32, 1)));
+                            const sc_b: u8 = @truncate(if ((g_in & 1) != 0) (sc_pair >> 8) else sc_pair);
+                            const ds = d * @as(f32, @floatFromInt(@as(i8, @bitCast(sc_b))));
+                            const ql = bl + @as(usize, half) * 64 + (if (m == 1 or m == 3) @as(usize, 32) else 0) + off16 + sub8;
+                            const qh = bl + 128 + @as(usize, half) * 32 + off16 + sub8;
+                            var isum: i32 = 0;
+                            inline for (0..2) |k| {
+                                const wl = loadU32A2(ql, k * 4);
+                                const nib = if (m < 2) (wl & 0x0F0F0F0F) else ((wl >> 4) & 0x0F0F0F0F);
+                                const hb = ((loadU32A2(qh, k * 4) >> msh) & 0x03030303) << 4;
+                                isum = sdot4(sub32Bytes(nib | hb), if (k == 0) x0 else x1, isum);
+                            }
+                            acc_g += (ds * xd) * @as(f32, @floatFromInt(isum));
+                        }
+                        // Up
+                        {
+                            const bl = wu_row + @as(usize, b) * 210;
+                            const d = f16ToF32(loadU16A2(bl, 208));
+                            const sc_pair = loadU16A2(bl, 192 + @as(usize, g_in & ~@as(u32, 1)));
+                            const sc_b: u8 = @truncate(if ((g_in & 1) != 0) (sc_pair >> 8) else sc_pair);
+                            const ds = d * @as(f32, @floatFromInt(@as(i8, @bitCast(sc_b))));
+                            const ql = bl + @as(usize, half) * 64 + (if (m == 1 or m == 3) @as(usize, 32) else 0) + off16 + sub8;
+                            const qh = bl + 128 + @as(usize, half) * 32 + off16 + sub8;
+                            var isum: i32 = 0;
+                            inline for (0..2) |k| {
+                                const wl = loadU32A2(ql, k * 4);
+                                const nib = if (m < 2) (wl & 0x0F0F0F0F) else ((wl >> 4) & 0x0F0F0F0F);
+                                const hb = ((loadU32A2(qh, k * 4) >> msh) & 0x03030303) << 4;
+                                isum = sdot4(sub32Bytes(nib | hb), if (k == 0) x0 else x1, isum);
+                            }
+                            acc_u += (ds * xd) * @as(f32, @floatFromInt(isum));
+                        }
+                    }
+                },
+                .q8_0 => {
+                    const total_h = nb_q8 * 2;
+                    var hi: u32 = lane;
+                    while (hi < total_h) : (hi += 32) {
+                        const b = hi >> 1;
+                        const k0: usize = @as(usize, hi & 1) * 4;
+                        const xb = &qx[b];
+                        const xd = xb.d;
+                        var xv: [4]u32 = undefined;
+                        inline for (0..4) |k| xv[k] = xb.q[k0 + k];
+                        {
+                            const bl = wg_row + @as(usize, b) * 34;
+                            const dw = f16ToF32(loadU16A2(bl, 0));
+                            var isum: i32 = 0;
+                            inline for (0..4) |k| isum = sdot4(loadU32A2(bl, 2 + (k0 + k) * 4), xv[k], isum);
+                            acc_g += (dw * xd) * @as(f32, @floatFromInt(isum));
+                        }
+                        {
+                            const bl = wu_row + @as(usize, b) * 34;
+                            const dw = f16ToF32(loadU16A2(bl, 0));
+                            var isum: i32 = 0;
+                            inline for (0..4) |k| isum = sdot4(loadU32A2(bl, 2 + (k0 + k) * 4), xv[k], isum);
+                            acc_u += (dw * xd) * @as(f32, @floatFromInt(isum));
+                        }
+                    }
+                },
+                .q4_0 => {
+                    var b: u32 = lane;
+                    while (b < nb_q8) : (b += 32) {
+                        const xb = &qx[b];
+                        const xd = xb.d;
+                        const xs = xb.s;
+                        var xv: [8]u32 = undefined;
+                        inline for (0..8) |k| xv[k] = xb.q[k];
+                        {
+                            const bl = wg_row + @as(usize, b) * 18;
+                            const d = f16ToF32(loadU16A2(bl, 0));
+                            var isum: i32 = 0;
+                            inline for (0..4) |k| {
+                                const w = loadU32A2(bl, 2 + k * 4);
+                                isum = sdot4(w & 0x0F0F0F0F, xv[k], isum);
+                                isum = sdot4((w >> 4) & 0x0F0F0F0F, xv[4 + k], isum);
+                            }
+                            acc_g += (d * xd) * @as(f32, @floatFromInt(isum)) - (8.0 * d) * xs;
+                        }
+                        {
+                            const bl = wu_row + @as(usize, b) * 18;
+                            const d = f16ToF32(loadU16A2(bl, 0));
+                            var isum: i32 = 0;
+                            inline for (0..4) |k| {
+                                const w = loadU32A2(bl, 2 + k * 4);
+                                isum = sdot4(w & 0x0F0F0F0F, xv[k], isum);
+                                isum = sdot4((w >> 4) & 0x0F0F0F0F, xv[4 + k], isum);
+                            }
+                            acc_u += (d * xd) * @as(f32, @floatFromInt(isum)) - (8.0 * d) * xs;
+                        }
+                    }
+                },
+            }
+        }
+        const sg = waveReduceSum32(acc_g);
+        const su = waveReduceSum32(acc_u);
+        if (lane == 0) {
+            lds_gu32[wy * 4 + @as(u32, ri)] = siluOrGelu(sg, is_gelu) * su;
+        }
+    }
+    barrier();
+    if (wy == 0) {
+        const v = lds_gu32[lane];
+        out_f32[r_base + lane] = v;
+        storeQ8Block32(v, lane, out_q8, blk_id);
+    }
+}
+
+pub export fn mmvq_gate_up_act_q8_q4_k(wg: [*]addrspace(.global) const u8, wu: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out_f32: [*]addrspace(.global) f32, out_q8: [*]addrspace(.global) Q8_1_Block, rows: u32, cols: u32, is_gelu: u32) callconv(.kernel) void {
+    mmvqGateUpActQ8Impl(.q4_k, wg, wu, qx, out_f32, out_q8, rows, cols, is_gelu);
+}
+pub export fn mmvq_gate_up_act_q8_q6_k(wg: [*]addrspace(.global) const u8, wu: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out_f32: [*]addrspace(.global) f32, out_q8: [*]addrspace(.global) Q8_1_Block, rows: u32, cols: u32, is_gelu: u32) callconv(.kernel) void {
+    mmvqGateUpActQ8Impl(.q6_k, wg, wu, qx, out_f32, out_q8, rows, cols, is_gelu);
+}
+pub export fn mmvq_gate_up_act_q8_q8_0(wg: [*]addrspace(.global) const u8, wu: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out_f32: [*]addrspace(.global) f32, out_q8: [*]addrspace(.global) Q8_1_Block, rows: u32, cols: u32, is_gelu: u32) callconv(.kernel) void {
+    mmvqGateUpActQ8Impl(.q8_0, wg, wu, qx, out_f32, out_q8, rows, cols, is_gelu);
+}
+pub export fn mmvq_gate_up_act_q8_q4_0(wg: [*]addrspace(.global) const u8, wu: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out_f32: [*]addrspace(.global) f32, out_q8: [*]addrspace(.global) Q8_1_Block, rows: u32, cols: u32, is_gelu: u32) callconv(.kernel) void {
+    mmvqGateUpActQ8Impl(.q4_0, wg, wu, qx, out_f32, out_q8, rows, cols, is_gelu);
 }

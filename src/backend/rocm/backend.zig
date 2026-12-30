@@ -520,6 +520,19 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
         use_pos_buf: bool,
         use_split_kv: bool,
     ) !void {
+        return self.recordLayerSplits(cfg, il, nt, pos0, use_pos_buf, use_split_kv, 8);
+    }
+
+    pub fn recordLayerSplits(
+        self: *RocmWorkspace,
+        cfg: *const Config,
+        il: usize,
+        nt: usize,
+        pos0: usize,
+        use_pos_buf: bool,
+        use_split_kv: bool,
+        n_splits: u32,
+    ) !void {
         const lw = &(self.weights.layers[il] orelse return error.InvalidConfig);
         const dev = self.dev;
         const nt32: u32 = @intCast(nt);
@@ -546,66 +559,86 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
             if (lw.bv) |bv| try dev.addBiasRows(self.v, bv, @intCast(lw.kv_dim), nt32);
         }
 
-        // 3. Per-head Q/K/V norms (Gemma 3/4, Qwen3)
-        if (lw.q_norm) |qn| try dev.rmsnormHeads(self.q, qn, hd32, nh32, nt32, cfg.eps);
-        if (lw.has_kv) {
-            if (lw.k_norm) |kn| try dev.rmsnormHeads(self.k, kn, hd32, nkv32, nt32, cfg.eps);
-            if (lw.v_norm) try dev.rmsnormHeads(self.v, null, hd32, nkv32, nt32, cfg.eps);
-        }
-
-        // 4. RoPE + FP16 KV store + Attention (Flash-Prefill / Split-KV / fdot2 decode)
+        // 3+4. Fused Q/K/V norm + full-head RoPE + FP16 KV store (5 kernels -> 1 when supported) + Attention
         const is_swa = lw.swa and cfg.swa_window > 0;
         const freq_buf = if (is_swa and self.weights.inv_freq_swa != null) self.weights.inv_freq_swa.? else self.weights.inv_freq;
         const slot_off = self.slot_byte_offsets[lw.kv_slot];
         const slot_max = self.slot_max_pos[lw.kv_slot];
         const win32: u32 = if (is_swa) @intCast(cfg.swa_window) else 0;
-        if (use_pos_buf) {
-            const pb = self.d_pos.?;
-            try dev.ropeInplacePos(self.q, freq_buf, pb, hd32, nh32, nrot32, cfg.rope_neox);
-            if (lw.has_kv) {
-                try dev.ropeInplacePos(self.k, freq_buf, pb, hd32, nkv32, nrot32, cfg.rope_neox);
-                try dev.kvStoreF16Pos(self.k, self.v, self.k_cache, self.v_cache, slot_off, pb, nkv32, hd32, slot_max, is_swa);
+        const can_fuse_qkv = (lw.head_dim <= 256 and lw.head_dim % 64 == 0 and lw.n_rot == lw.head_dim);
+
+        if (can_fuse_qkv) {
+            if (use_pos_buf) {
+                try dev.qkvNormRopeKvStorePos(self.q, self.k, self.v, lw.q_norm, lw.k_norm, freq_buf, self.k_cache, self.v_cache, slot_off, self.d_pos.?, nh32, nkv32, hd32, slot_max, cfg.eps, cfg.rope_neox, is_swa, lw.has_kv, lw.v_norm);
+            } else {
+                try dev.qkvNormRopeKvStore(self.q, self.k, self.v, lw.q_norm, lw.k_norm, freq_buf, self.k_cache, self.v_cache, slot_off, nh32, nkv32, hd32, slot_max, @intCast(pos0), nt32, cfg.eps, cfg.rope_neox, is_swa, lw.has_kv, lw.v_norm);
             }
-            try dev.attnCausalF16Pos(self.q, self.k_cache, self.v_cache, slot_off, self.att, pb, nh32, nkv32, hd32, slot_max, win32, is_swa, lw.attn_scale, use_split_kv, 8);
         } else {
-            try dev.ropeInplace(self.q, freq_buf, hd32, nh32, nrot32, @intCast(pos0), nt32, cfg.rope_neox);
+            if (lw.q_norm) |qn| try dev.rmsnormHeads(self.q, qn, hd32, nh32, nt32, cfg.eps);
             if (lw.has_kv) {
-                try dev.ropeInplace(self.k, freq_buf, hd32, nkv32, nrot32, @intCast(pos0), nt32, cfg.rope_neox);
-                try dev.kvStoreF16(self.k, self.v, self.k_cache, self.v_cache, slot_off, nkv32, hd32, slot_max, @intCast(pos0), nt32, is_swa);
+                if (lw.k_norm) |kn| try dev.rmsnormHeads(self.k, kn, hd32, nkv32, nt32, cfg.eps);
+                if (lw.v_norm) try dev.rmsnormHeads(self.v, null, hd32, nkv32, nt32, cfg.eps);
             }
+            if (use_pos_buf) {
+                const pb = self.d_pos.?;
+                try dev.ropeInplacePos(self.q, freq_buf, pb, hd32, nh32, nrot32, cfg.rope_neox);
+                if (lw.has_kv) {
+                    try dev.ropeInplacePos(self.k, freq_buf, pb, hd32, nkv32, nrot32, cfg.rope_neox);
+                    try dev.kvStoreF16Pos(self.k, self.v, self.k_cache, self.v_cache, slot_off, pb, nkv32, hd32, slot_max, is_swa);
+                }
+            } else {
+                try dev.ropeInplace(self.q, freq_buf, hd32, nh32, nrot32, @intCast(pos0), nt32, cfg.rope_neox);
+                if (lw.has_kv) {
+                    try dev.ropeInplace(self.k, freq_buf, hd32, nkv32, nrot32, @intCast(pos0), nt32, cfg.rope_neox);
+                    try dev.kvStoreF16(self.k, self.v, self.k_cache, self.v_cache, slot_off, nkv32, hd32, slot_max, @intCast(pos0), nt32, is_swa);
+                }
+            }
+        }
+
+        if (use_pos_buf) {
+            try dev.attnCausalF16Pos(self.q, self.k_cache, self.v_cache, slot_off, self.att, self.d_pos.?, nh32, nkv32, hd32, slot_max, win32, is_swa, lw.attn_scale, use_split_kv, n_splits);
+        } else {
             try dev.attnCausalF16(self.q, self.k_cache, self.v_cache, slot_off, self.att, nh32, nkv32, hd32, slot_max, @intCast(pos0), nt32, win32, is_swa, lw.attn_scale);
         }
 
-        // 5. Output projection + optional Gemma 3/4 sandwich norm
+        // 5+6. Output projection + fused sandwich post-norm + pre-FFN RMSNorm (+ Q8_1)
         if (self.att_q8) |aq8| try dev.quantizeQ8_1(self.att, aq8, @intCast(lw.q_dim), nt32);
         if (lw.post_mix_norm) |pmn| {
             try self.dispatchMatmul(&lw.wo, self.att, self.att_q8, self.tmp, nt, false);
-            try dev.postNormAdd(self.x, self.tmp, pmn, dim32, nt32, cfg.eps);
+            if (self.xn_q8) |q8| {
+                try dev.postNormAddRmsnormQ8(self.x, self.tmp, pmn, lw.ffn_norm, self.xn, q8, dim32, nt32, cfg.eps);
+            } else {
+                try dev.postNormAdd(self.x, self.tmp, pmn, dim32, nt32, cfg.eps);
+                try dev.rmsnormF32(self.x, lw.ffn_norm, self.xn, 0, dim32, nt32, cfg.eps);
+            }
         } else {
             try self.dispatchMatmul(&lw.wo, self.att, self.att_q8, self.x, nt, true);
-        }
-
-        // 6. Pre-FFN RMSNorm (+ fused Q8_1)
-        if (self.xn_q8) |q8| {
-            try dev.rmsnormQ8(self.x, lw.ffn_norm, self.xn, q8, 0, dim32, nt32, cfg.eps);
-        } else {
-            try dev.rmsnormF32(self.x, lw.ffn_norm, self.xn, 0, dim32, nt32, cfg.eps);
+            if (self.xn_q8) |q8| {
+                try dev.rmsnormQ8(self.x, lw.ffn_norm, self.xn, q8, 0, dim32, nt32, cfg.eps);
+            } else {
+                try dev.rmsnormF32(self.x, lw.ffn_norm, self.xn, 0, dim32, nt32, cfg.eps);
+            }
         }
 
         // 7. FFN Gate + Up + fused SwiGLU/GeGLU (+ Q8_1) + Down + optional sandwich norm
         const l_ffn: u32 = @intCast(lw.w_gate.rows);
-        try self.dispatchMatmul(&lw.w_gate, self.xn, self.xn_q8, self.hb, nt, false);
-        try self.dispatchMatmul(&lw.w_up, self.xn, self.xn_q8, self.hb2, nt, false);
-        if (self.hb_q8) |hq8| {
-            try dev.siluGeluMulQ8(self.hb, self.hb2, self.hb, hq8, l_ffn, nt32, cfg.gelu);
+        const can_fuse_gu = (nt == 1 and lw.w_gate.typ == lw.w_up.typ and self.xn_q8 != null and self.hb_q8 != null and device_mod.supportsFusedGateUp(lw.w_gate.typ, lw.w_gate.cols, lw.w_gate.rows));
+        if (can_fuse_gu) {
+            try dev.mmvqGateUpActQ8(lw.w_gate.typ, lw.w_gate.buf, lw.w_up.buf, self.xn_q8.?, self.hb, self.hb_q8.?, l_ffn, @intCast(lw.w_gate.cols), cfg.gelu);
         } else {
-            var pg = self.hb.ptr;
-            var pu = self.hb2.ptr;
-            var pn: u32 = nt32 * l_ffn;
-            var pig: u32 = @intFromBool(cfg.gelu);
-            var params = [_]?*anyopaque{ @ptrCast(&pg), @ptrCast(&pu), @ptrCast(&pn), @ptrCast(&pig) };
-            if (dev.api.moduleLaunchKernel(dev.kernels.silu_gelu_mul, (pn + 63) / 64, 1, 1, 64, 1, 1, 0, dev.stream, &params, null) != 0)
-                return error.HipLaunchFailed;
+            try self.dispatchMatmul(&lw.w_gate, self.xn, self.xn_q8, self.hb, nt, false);
+            try self.dispatchMatmul(&lw.w_up, self.xn, self.xn_q8, self.hb2, nt, false);
+            if (self.hb_q8) |hq8| {
+                try dev.siluGeluMulQ8(self.hb, self.hb2, self.hb, hq8, l_ffn, nt32, cfg.gelu);
+            } else {
+                var pg = self.hb.ptr;
+                var pu = self.hb2.ptr;
+                var pn: u32 = nt32 * l_ffn;
+                var pig: u32 = @intFromBool(cfg.gelu);
+                var params = [_]?*anyopaque{ @ptrCast(&pg), @ptrCast(&pu), @ptrCast(&pn), @ptrCast(&pig) };
+                if (dev.api.moduleLaunchKernel(dev.kernels.silu_gelu_mul, (pn + 63) / 64, 1, 1, 64, 1, 1, 0, dev.stream, &params, null) != 0)
+                    return error.HipLaunchFailed;
+            }
         }
         if (lw.post_ffn_norm) |pfn| {
             try self.dispatchMatmul(&lw.w_down, self.hb, self.hb_q8, self.tmp, nt, false);
@@ -650,13 +683,14 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
             const pos_u32 = [1]u32{@intCast(pos0)};
             try dev.upload(self.d_pos.?, std.mem.sliceAsBytes(&pos_u32));
             const use_split = (pos0 >= 128 and self.max_hd <= 256);
+            const decode_splits: u32 = if (cfg.n_kv_heads <= 8) 16 else 8;
             const slot = if (use_split) &self.decode_graph_long else &self.decode_graph_short;
             if (slot.* == null) {
-                if (use_split) try dev.prepareAttnSplitScratch(@intCast(cfg.n_heads), @intCast(self.max_hd), 8);
+                if (use_split) try dev.prepareAttnSplitScratch(@intCast(cfg.n_heads), @intCast(self.max_hd), decode_splits);
                 if (dev.graphBeginCapture()) |_| {
                     var cap_ok = true;
                     for (0..self.weights.layers.len) |il| {
-                        self.recordLayer(cfg, il, 1, pos0, true, use_split) catch {
+                        self.recordLayerSplits(cfg, il, 1, pos0, true, use_split, decode_splits) catch {
                             cap_ok = false;
                             break;
                         };
@@ -710,13 +744,14 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
             const pos_u32 = [1]u32{@intCast(pos0)};
             try dev.upload(self.d_pos.?, std.mem.sliceAsBytes(&pos_u32));
             const use_split = (pos0 >= 128 and self.max_hd <= 256);
+            const decode_splits: u32 = if (cfg.n_kv_heads <= 8) 16 else 8;
             const slot = if (use_split) &self.decode_graph_long_argmax else &self.decode_graph_short_argmax;
             if (slot.* == null) {
-                if (use_split) try dev.prepareAttnSplitScratch(@intCast(cfg.n_heads), @intCast(self.max_hd), 8);
+                if (use_split) try dev.prepareAttnSplitScratch(@intCast(cfg.n_heads), @intCast(self.max_hd), decode_splits);
                 if (dev.graphBeginCapture()) |_| {
                     var cap_ok = true;
                     for (0..self.weights.layers.len) |il| {
-                        self.recordLayer(cfg, il, 1, pos0, true, use_split) catch {
+                        self.recordLayerSplits(cfg, il, 1, pos0, true, use_split, decode_splits) catch {
                             cap_ok = false;
                             break;
                         };
@@ -1244,6 +1279,384 @@ test "ROCm gfx1030 kernels match CPU reference (when AMD HIP GPU present)" {
             var got: [1]u32 = undefined;
             try dev.download(d_out, std.mem.sliceAsBytes(&got));
             try std.testing.expectEqual(want, got[0]);
+        }
+    }
+
+    // 6. Wave 2: GQA Split-KV (n_splits=16, g=2 hd=256 & g=4 hd=128, with & without SWA)
+    {
+        const cases_s = [_]struct { nh: u32, nkv: u32, hd: u32, is_swa: bool }{
+            .{ .nh = 8, .nkv = 4, .hd = 256, .is_swa = false },
+            .{ .nh = 8, .nkv = 4, .hd = 256, .is_swa = true },
+            .{ .nh = 8, .nkv = 2, .hd = 128, .is_swa = false },
+        };
+        const n_kv_tok: u32 = 200;
+        const pos_q: u32 = 199;
+        const swa_w: u32 = 128;
+        const slot_m: u32 = 160;
+        for (cases_s) |sc| {
+            const sm = if (sc.is_swa) slot_m else n_kv_tok;
+            const scale_s: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(sc.hd)));
+            const hq = try gpa.alloc(f32, sc.nh * sc.hd);
+            defer gpa.free(hq);
+            const hk = try gpa.alloc(f32, @as(usize, n_kv_tok) * sc.nkv * sc.hd);
+            defer gpa.free(hk);
+            const hv = try gpa.alloc(f32, @as(usize, n_kv_tok) * sc.nkv * sc.hd);
+            defer gpa.free(hv);
+            for (hq) |*v| v.* = r.floatNorm(f32) * 0.25;
+            for (hk) |*v| v.* = r.floatNorm(f32) * 0.25;
+            for (hv) |*v| v.* = r.floatNorm(f32) * 0.25;
+            var dq = try dev.allocUpload(std.mem.sliceAsBytes(hq));
+            defer dq.deinit(dev);
+            var dkc = try dev.allocBuffer(@as(usize, sc.nkv) * sm * sc.hd * 2);
+            defer dkc.deinit(dev);
+            var dvc = try dev.allocBuffer(@as(usize, sc.nkv) * sm * sc.hd * 2);
+            defer dvc.deinit(dev);
+            if (sc.is_swa) {
+                const c1: u32 = 100;
+                const c2: u32 = n_kv_tok - c1;
+                var dk1 = try dev.allocUpload(std.mem.sliceAsBytes(hk[0 .. @as(usize, c1) * sc.nkv * sc.hd]));
+                defer dk1.deinit(dev);
+                var dv1 = try dev.allocUpload(std.mem.sliceAsBytes(hv[0 .. @as(usize, c1) * sc.nkv * sc.hd]));
+                defer dv1.deinit(dev);
+                try dev.kvStoreF16(dk1, dv1, dkc, dvc, 0, sc.nkv, sc.hd, sm, 0, c1, true);
+                const off = @as(usize, c1) * sc.nkv * sc.hd;
+                var dk2 = try dev.allocUpload(std.mem.sliceAsBytes(hk[off..]));
+                defer dk2.deinit(dev);
+                var dv2 = try dev.allocUpload(std.mem.sliceAsBytes(hv[off..]));
+                defer dv2.deinit(dev);
+                try dev.kvStoreF16(dk2, dv2, dkc, dvc, 0, sc.nkv, sc.hd, sm, c1, c2, true);
+            } else {
+                var dk = try dev.allocUpload(std.mem.sliceAsBytes(hk));
+                defer dk.deinit(dev);
+                var dv = try dev.allocUpload(std.mem.sliceAsBytes(hv));
+                defer dv.deinit(dev);
+                try dev.kvStoreF16(dk, dv, dkc, dvc, 0, sc.nkv, sc.hd, sm, 0, n_kv_tok, false);
+            }
+            var dpos = try dev.allocUpload(std.mem.sliceAsBytes(&[1]u32{pos_q}));
+            defer dpos.deinit(dev);
+            var dout_s = try dev.allocBuffer(sc.nh * sc.hd * 4);
+            defer dout_s.deinit(dev);
+            try dev.prepareAttnSplitScratch(sc.nh, sc.hd, 16);
+            try dev.attnCausalF16Pos(dq, dkc, dvc, 0, dout_s, dpos, sc.nh, sc.nkv, sc.hd, sm, if (sc.is_swa) swa_w else 0, sc.is_swa, scale_s, true, 16);
+            const got = try gpa.alloc(f32, sc.nh * sc.hd);
+            defer gpa.free(got);
+            try dev.download(dout_s, std.mem.sliceAsBytes(got));
+
+            const gr = sc.nh / sc.nkv;
+            const lo: usize = if (sc.is_swa and pos_q + 1 > swa_w) pos_q + 1 - swa_w else 0;
+            for (0..sc.nh) |h| {
+                const kh = h / gr;
+                var scv: [200]f64 = undefined;
+                var mx: f64 = -std.math.inf(f64);
+                for (lo..n_kv_tok) |p| {
+                    var dot: f64 = 0;
+                    for (0..sc.hd) |d| dot += @as(f64, hq[h * sc.hd + d]) * @as(f32, @floatCast(@as(f16, @floatCast(hk[(p * sc.nkv + kh) * sc.hd + d]))));
+                    scv[p] = dot * scale_s;
+                    mx = @max(mx, scv[p]);
+                }
+                var smv: f64 = 0;
+                for (lo..n_kv_tok) |p| {
+                    scv[p] = @exp(scv[p] - mx);
+                    smv += scv[p];
+                }
+                for (0..sc.hd) |d| {
+                    var want: f64 = 0;
+                    for (lo..n_kv_tok) |p| want += (scv[p] / smv) * @as(f32, @floatCast(@as(f16, @floatCast(hv[(p * sc.nkv + kh) * sc.hd + d]))));
+                    try std.testing.expectApproxEqAbs(want, got[h * sc.hd + d], 5e-3);
+                }
+            }
+        }
+    }
+
+    // 7. Wave 2: Fused qkv_norm_rope_kv_store (neox true/false, q/k/v norms, SWA)
+    {
+        for ([_]bool{ true, false }) |neox_f| {
+            const nh: u32 = 4;
+            const nkv: u32 = 2;
+            const hd: u32 = 128;
+            const sm: u32 = 16;
+            const pos_f: u32 = 19;
+            const eps_f: f32 = 1e-5;
+            const hq = try gpa.alloc(f32, nh * hd);
+            defer gpa.free(hq);
+            const hk = try gpa.alloc(f32, nkv * hd);
+            defer gpa.free(hk);
+            const hv = try gpa.alloc(f32, nkv * hd);
+            defer gpa.free(hv);
+            var hqn: [hd]f32 = undefined;
+            var hkn: [hd]f32 = undefined;
+            var hf: [hd / 2]f32 = undefined;
+            for (hq) |*v| v.* = r.floatNorm(f32);
+            for (hk) |*v| v.* = r.floatNorm(f32);
+            for (hv) |*v| v.* = r.floatNorm(f32);
+            for (&hqn) |*v| v.* = 0.5 + r.float(f32);
+            for (&hkn) |*v| v.* = 0.5 + r.float(f32);
+            for (&hf, 0..) |*v, i| v.* = 1.0 / std.math.pow(f32, 10000.0, @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(hd)));
+
+            var dqn = try dev.allocUpload(std.mem.sliceAsBytes(&hqn));
+            defer dqn.deinit(dev);
+            var dkn = try dev.allocUpload(std.mem.sliceAsBytes(&hkn));
+            defer dkn.deinit(dev);
+            var df = try dev.allocUpload(std.mem.sliceAsBytes(&hf));
+            defer df.deinit(dev);
+
+            // Reference: separate kernels
+            var dq_r = try dev.allocUpload(std.mem.sliceAsBytes(hq));
+            defer dq_r.deinit(dev);
+            var dk_r = try dev.allocUpload(std.mem.sliceAsBytes(hk));
+            defer dk_r.deinit(dev);
+            var dv_r = try dev.allocUpload(std.mem.sliceAsBytes(hv));
+            defer dv_r.deinit(dev);
+            var dkc_r = try dev.allocBuffer(@as(usize, nkv) * sm * hd * 2);
+            defer dkc_r.deinit(dev);
+            var dvc_r = try dev.allocBuffer(@as(usize, nkv) * sm * hd * 2);
+            defer dvc_r.deinit(dev);
+            try dev.rmsnormHeads(dq_r, dqn, hd, nh, 1, eps_f);
+            try dev.rmsnormHeads(dk_r, dkn, hd, nkv, 1, eps_f);
+            try dev.rmsnormHeads(dv_r, null, hd, nkv, 1, eps_f);
+            try dev.ropeInplace(dq_r, df, hd, nh, hd, pos_f, 1, neox_f);
+            try dev.ropeInplace(dk_r, df, hd, nkv, hd, pos_f, 1, neox_f);
+            try dev.kvStoreF16(dk_r, dv_r, dkc_r, dvc_r, 0, nkv, hd, sm, pos_f, 1, true);
+
+            // Fused kernel
+            var dq_f = try dev.allocUpload(std.mem.sliceAsBytes(hq));
+            defer dq_f.deinit(dev);
+            var dk_f = try dev.allocUpload(std.mem.sliceAsBytes(hk));
+            defer dk_f.deinit(dev);
+            var dv_f = try dev.allocUpload(std.mem.sliceAsBytes(hv));
+            defer dv_f.deinit(dev);
+            var dkc_f = try dev.allocBuffer(@as(usize, nkv) * sm * hd * 2);
+            defer dkc_f.deinit(dev);
+            var dvc_f = try dev.allocBuffer(@as(usize, nkv) * sm * hd * 2);
+            defer dvc_f.deinit(dev);
+            try dev.qkvNormRopeKvStore(dq_f, dk_f, dv_f, dqn, dkn, df, dkc_f, dvc_f, 0, nh, nkv, hd, sm, pos_f, 1, eps_f, neox_f, true, true, true);
+
+            const q_ref = try gpa.alloc(f32, nh * hd);
+            defer gpa.free(q_ref);
+            const q_fus = try gpa.alloc(f32, nh * hd);
+            defer gpa.free(q_fus);
+            try dev.download(dq_r, std.mem.sliceAsBytes(q_ref));
+            try dev.download(dq_f, std.mem.sliceAsBytes(q_fus));
+            for (q_ref, q_fus) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-4);
+
+            const kv_n: usize = @as(usize, nkv) * sm * hd;
+            const pr: usize = pos_f % sm;
+            const kr_h = try gpa.alloc(f16, kv_n);
+            defer gpa.free(kr_h);
+            const kf_h = try gpa.alloc(f16, kv_n);
+            defer gpa.free(kf_h);
+            const vr_h = try gpa.alloc(f16, kv_n);
+            defer gpa.free(vr_h);
+            const vf_h = try gpa.alloc(f16, kv_n);
+            defer gpa.free(vf_h);
+            try dev.download(dkc_r, std.mem.sliceAsBytes(kr_h));
+            try dev.download(dkc_f, std.mem.sliceAsBytes(kf_h));
+            try dev.download(dvc_r, std.mem.sliceAsBytes(vr_h));
+            try dev.download(dvc_f, std.mem.sliceAsBytes(vf_h));
+            for (0..nkv) |kh| {
+                const base = (kh * sm + pr) * hd;
+                for (0..hd) |d| {
+                    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(kr_h[base + d])), @as(f32, @floatCast(kf_h[base + d])), 2e-3);
+                    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(vr_h[base + d])), @as(f32, @floatCast(vf_h[base + d])), 2e-3);
+                }
+            }
+        }
+    }
+
+    // 8. Wave 2: Fused post_norm_add_rmsnorm_q8 vs separate post_norm_add + rmsnorm_q8_1
+    {
+        const dim_p: u32 = 256;
+        var h_x: [dim_p]f32 = undefined;
+        var h_t: [dim_p]f32 = undefined;
+        var h_wp: [dim_p]f32 = undefined;
+        var h_wn: [dim_p]f32 = undefined;
+        for (0..dim_p) |i| {
+            h_x[i] = r.floatNorm(f32);
+            h_t[i] = r.floatNorm(f32);
+            h_wp[i] = 0.5 + r.float(f32);
+            h_wn[i] = 0.5 + r.float(f32);
+        }
+        var dwp = try dev.allocUpload(std.mem.sliceAsBytes(&h_wp));
+        defer dwp.deinit(dev);
+        var dwn = try dev.allocUpload(std.mem.sliceAsBytes(&h_wn));
+        defer dwn.deinit(dev);
+        var dt = try dev.allocUpload(std.mem.sliceAsBytes(&h_t));
+        defer dt.deinit(dev);
+
+        var dx_r = try dev.allocUpload(std.mem.sliceAsBytes(&h_x));
+        defer dx_r.deinit(dev);
+        var dy_r = try dev.allocBuffer(dim_p * 4);
+        defer dy_r.deinit(dev);
+        var dq_r = try dev.allocBuffer((dim_p / 32) * 40);
+        defer dq_r.deinit(dev);
+        try dev.postNormAdd(dx_r, dt, dwp, dim_p, 1, 1e-5);
+        try dev.rmsnormQ8(dx_r, dwn, dy_r, dq_r, 0, dim_p, 1, 1e-5);
+
+        var dx_f = try dev.allocUpload(std.mem.sliceAsBytes(&h_x));
+        defer dx_f.deinit(dev);
+        var dy_f = try dev.allocBuffer(dim_p * 4);
+        defer dy_f.deinit(dev);
+        var dq_f = try dev.allocBuffer((dim_p / 32) * 40);
+        defer dq_f.deinit(dev);
+        try dev.postNormAddRmsnormQ8(dx_f, dt, dwp, dwn, dy_f, dq_f, dim_p, 1, 1e-5);
+
+        var xr: [dim_p]f32 = undefined;
+        var xf: [dim_p]f32 = undefined;
+        var yr: [dim_p]f32 = undefined;
+        var yf: [dim_p]f32 = undefined;
+        try dev.download(dx_r, std.mem.sliceAsBytes(&xr));
+        try dev.download(dx_f, std.mem.sliceAsBytes(&xf));
+        try dev.download(dy_r, std.mem.sliceAsBytes(&yr));
+        try dev.download(dy_f, std.mem.sliceAsBytes(&yf));
+        for (xr, xf) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-4);
+        for (yr, yf) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-4);
+        var qr: [(dim_p / 32) * 40]u8 = undefined;
+        var qf: [(dim_p / 32) * 40]u8 = undefined;
+        try dev.download(dq_r, &qr);
+        try dev.download(dq_f, &qf);
+        try std.testing.expectEqualSlices(u8, &qr, &qf);
+    }
+
+    // 9. Wave 2: Fused mmvq_gate_up_act_q8_{q4_k,q6_k,q8_0,q4_0} (SwiGLU & GeGLU) vs separate
+    {
+        const rows_g: u32 = 64;
+        const cols_g: u32 = 256;
+        var hx_g: [cols_g]f32 = undefined;
+        for (&hx_g) |*v| v.* = r.floatNorm(f32);
+        var dx_g = try dev.allocUpload(std.mem.sliceAsBytes(&hx_g));
+        defer dx_g.deinit(dev);
+        var dqx_g = try dev.allocBuffer((cols_g / 32) * 40);
+        defer dqx_g.deinit(dev);
+        try dev.quantizeQ8_1(dx_g, dqx_g, cols_g, 1);
+
+        var dg_r = try dev.allocBuffer(rows_g * 4);
+        defer dg_r.deinit(dev);
+        var du_r = try dev.allocBuffer(rows_g * 4);
+        defer du_r.deinit(dev);
+        var doq_r = try dev.allocBuffer((rows_g / 32) * 40);
+        defer doq_r.deinit(dev);
+        var dof_f = try dev.allocBuffer(rows_g * 4);
+        defer dof_f.deinit(dev);
+        var doq_f = try dev.allocBuffer((rows_g / 32) * 40);
+        defer doq_f.deinit(dev);
+
+        inline for ([_]GgmlType{ .q4_k, .q6_k, .q8_0, .q4_0 }) |typ| {
+            const l = typ.layout().?;
+            const rb = cols_g / l.block * l.bytes;
+            const wg_b = try gpa.alloc(u8, rows_g * rb);
+            defer gpa.free(wg_b);
+            const wu_b = try gpa.alloc(u8, rows_g * rb);
+            defer gpa.free(wu_b);
+            r.bytes(wg_b);
+            r.bytes(wu_b);
+            const putF16 = struct {
+                fn f(dst: []u8, v: f32) void {
+                    std.mem.writeInt(u16, dst[0..2], @bitCast(@as(f16, @floatCast(v))), .little);
+                }
+            }.f;
+            for ([_][]u8{ wg_b, wu_b }) |wb| {
+                for (0..rows_g * (cols_g / l.block)) |b| {
+                    const blk = wb[b * l.bytes ..][0..l.bytes];
+                    switch (typ) {
+                        .q4_0, .q8_0 => putF16(blk[0..2], 0.01 + r.float(f32) * 0.05),
+                        .q4_k => {
+                            putF16(blk[0..2], 0.01 + r.float(f32) * 0.05);
+                            putF16(blk[2..4], 0.01 + r.float(f32) * 0.05);
+                        },
+                        .q6_k => putF16(blk[208..210], 0.01 + r.float(f32) * 0.05),
+                        else => unreachable,
+                    }
+                }
+            }
+            var dwg = try dev.allocUpload(wg_b);
+            defer dwg.deinit(dev);
+            var dwu = try dev.allocUpload(wu_b);
+            defer dwu.deinit(dev);
+
+            inline for ([_]bool{ false, true }) |is_gelu| {
+                try dev.matvecQ8(typ, dwg, dx_g, dqx_g, dg_r, rows_g, cols_g, 1, rows_g, false, 1.0);
+                try dev.matvecQ8(typ, dwu, dx_g, dqx_g, du_r, rows_g, cols_g, 1, rows_g, false, 1.0);
+                try dev.siluGeluMulQ8(dg_r, du_r, dg_r, doq_r, rows_g, 1, is_gelu);
+                try dev.mmvqGateUpActQ8(typ, dwg, dwu, dqx_g, dof_f, doq_f, rows_g, cols_g, is_gelu);
+
+                var fr: [rows_g]f32 = undefined;
+                var ff: [rows_g]f32 = undefined;
+                try dev.download(dg_r, std.mem.sliceAsBytes(&fr));
+                try dev.download(dof_f, std.mem.sliceAsBytes(&ff));
+                for (fr, ff) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-4);
+                var qr: [(rows_g / 32) * 40]u8 = undefined;
+                var qf: [(rows_g / 32) * 40]u8 = undefined;
+                try dev.download(doq_r, &qr);
+                try dev.download(doq_f, &qf);
+                try std.testing.expectEqualSlices(u8, &qr, &qf);
+            }
+        }
+    }
+
+    // 10. Wave 2: Wide 128x64 mmq128_{q4_k,q6_k,q8_0,q4_0} (rows=2048, cols=256, ntok=64) vs CPU reference
+    {
+        const rows_w: u32 = 2048;
+        const cols_w: u32 = 256;
+        const nt_w: u32 = 64;
+        const hx_w = try gpa.alloc(f32, @as(usize, nt_w) * cols_w);
+        defer gpa.free(hx_w);
+        for (hx_w) |*v| v.* = r.floatNorm(f32);
+        var dx_w = try dev.allocUpload(std.mem.sliceAsBytes(hx_w));
+        defer dx_w.deinit(dev);
+        var dqx_w = try dev.allocBuffer(@as(usize, nt_w) * (cols_w / 32) * 40);
+        defer dqx_w.deinit(dev);
+        try dev.quantizeQ8_1(dx_w, dqx_w, cols_w, nt_w);
+        var dout_w = try dev.allocBuffer(@as(usize, nt_w) * rows_w * 4);
+        defer dout_w.deinit(dev);
+        const hout_w = try gpa.alloc(f32, @as(usize, nt_w) * rows_w);
+        defer gpa.free(hout_w);
+
+        const putF16 = struct {
+            fn f(dst: []u8, v: f32) void {
+                std.mem.writeInt(u16, dst[0..2], @bitCast(@as(f16, @floatCast(v))), .little);
+            }
+        }.f;
+
+        inline for ([_]GgmlType{ .q4_k, .q6_k, .q8_0, .q4_0 }) |typ| {
+            const l = typ.layout().?;
+            const rb = cols_w / l.block * l.bytes;
+            const wb = try gpa.alloc(u8, @as(usize, rows_w) * rb);
+            defer gpa.free(wb);
+            r.bytes(wb);
+            for (0..@as(usize, rows_w) * (cols_w / l.block)) |b| {
+                const blk = wb[b * l.bytes ..][0..l.bytes];
+                switch (typ) {
+                    .q4_0, .q8_0 => putF16(blk[0..2], 0.01 + r.float(f32) * 0.05),
+                    .q4_k => {
+                        putF16(blk[0..2], 0.01 + r.float(f32) * 0.05);
+                        putF16(blk[2..4], 0.01 + r.float(f32) * 0.05);
+                    },
+                    .q6_k => putF16(blk[208..210], 0.01 + r.float(f32) * 0.05),
+                    else => unreachable,
+                }
+            }
+            var dw = try dev.allocUpload(wb);
+            defer dw.deinit(dev);
+            try dev.matvecQ8(typ, dw, dx_w, dqx_w, dout_w, rows_w, cols_w, nt_w, rows_w, false, 0.5);
+            try dev.download(dout_w, std.mem.sliceAsBytes(hout_w));
+
+            // Compare directly against verified 64x64 mmq_* on two 128-row slices (tol 1e-3, zero Q8_1 noise)
+            const ref_rows: u32 = 128;
+            var dout_r = try dev.allocBuffer(@as(usize, nt_w) * ref_rows * 4);
+            defer dout_r.deinit(dev);
+            const hout_r = try gpa.alloc(f32, @as(usize, nt_w) * ref_rows);
+            defer gpa.free(hout_r);
+            for ([_]usize{ 0, 1920 }) |r_off| {
+                var dw_sub = try dev.allocUpload(wb[r_off * rb ..][0 .. @as(usize, ref_rows) * rb]);
+                defer dw_sub.deinit(dev);
+                try dev.matvecQ8(typ, dw_sub, dx_w, dqx_w, dout_r, ref_rows, cols_w, nt_w, ref_rows, false, 0.5);
+                try dev.download(dout_r, std.mem.sliceAsBytes(hout_r));
+                for (0..nt_w) |ti| {
+                    for (0..ref_rows) |ri| {
+                        try std.testing.expectApproxEqAbs(hout_r[ti * ref_rows + ri], hout_w[ti * rows_w + r_off + ri], 1e-3);
+                    }
+                }
+            }
         }
     }
 }
