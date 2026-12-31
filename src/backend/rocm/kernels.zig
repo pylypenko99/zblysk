@@ -1460,9 +1460,15 @@ inline fn mmvqF16Impl(comptime NC: u32, w_bytes: [*]addrspace(.global) const u8,
         }
     }
 }
-pub export fn mmvq_f16_n1(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqF16Impl(1, w, x, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_f16_n4(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqF16Impl(4, w, x, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_f16_n8(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqF16Impl(8, w, x, out, rows, cols, ntok, out_stride, accumulate, scale); }
+pub export fn mmvq_f16_n1(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqF16Impl(1, w, x, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_f16_n4(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqF16Impl(4, w, x, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_f16_n8(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqF16Impl(8, w, x, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
 
 pub export fn mmq_f16(w_bytes: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
     const tx: u32 = @intCast(@workItemId(0));
@@ -1545,9 +1551,15 @@ inline fn mmvqBf16Impl(comptime NC: u32, w_bytes: [*]addrspace(.global) const u8
         }
     }
 }
-pub export fn mmvq_bf16_n1(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqBf16Impl(1, w, x, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_bf16_n4(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqBf16Impl(4, w, x, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_bf16_n8(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqBf16Impl(8, w, x, out, rows, cols, ntok, out_stride, accumulate, scale); }
+pub export fn mmvq_bf16_n1(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqBf16Impl(1, w, x, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_bf16_n4(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqBf16Impl(4, w, x, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_bf16_n8(w: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqBf16Impl(8, w, x, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
 
 pub export fn mmq_bf16(w_bytes: [*]addrspace(.global) const u8, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
     const tx: u32 = @intCast(@workItemId(0));
@@ -2162,42 +2174,114 @@ inline fn mmvqIq4XsImpl(comptime NC: u32, w_bytes: [*]addrspace(.global) const u
     }
 }
 
-pub export fn mmvq_q8_0_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ8_0Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q8_0_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ8_0Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q8_0_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ8_0Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q4_0_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ4_0Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q4_0_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ4_0Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q4_0_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ4_0Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q4_1_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ4_1Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q4_1_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ4_1Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q4_1_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ4_1Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q5_0_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ5_0Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q5_0_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ5_0Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q5_0_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ5_0Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q5_1_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ5_1Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q5_1_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ5_1Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q5_1_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ5_1Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_iq4_nl_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqIq4NlImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_iq4_nl_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqIq4NlImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_iq4_nl_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqIq4NlImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q2_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ2KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q2_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ2KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q2_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ2KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q3_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ3KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q3_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ3KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q3_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ3KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q4_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ4KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q4_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ4KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q4_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ4KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q5_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ5KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q5_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ5KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q5_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ5KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q6_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ6KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q6_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ6KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_q6_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqQ6KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_iq4_xs_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqIq4XsImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_iq4_xs_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqIq4XsImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmvq_iq4_xs_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmvqIq4XsImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
+pub export fn mmvq_q8_0_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ8_0Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q8_0_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ8_0Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q8_0_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ8_0Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q4_0_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ4_0Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q4_0_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ4_0Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q4_0_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ4_0Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q4_1_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ4_1Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q4_1_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ4_1Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q4_1_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ4_1Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q5_0_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ5_0Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q5_0_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ5_0Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q5_0_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ5_0Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q5_1_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ5_1Impl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q5_1_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ5_1Impl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q5_1_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ5_1Impl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_iq4_nl_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqIq4NlImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_iq4_nl_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqIq4NlImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_iq4_nl_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqIq4NlImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q2_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ2KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q2_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ2KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q2_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ2KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q3_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ3KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q3_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ3KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q3_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ3KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q4_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ4KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q4_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ4KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q4_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ4KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q5_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ5KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q5_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ5KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q5_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ5KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q6_k_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ6KImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q6_k_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ6KImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_q6_k_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqQ6KImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_iq4_xs_n1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqIq4XsImpl(1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_iq4_xs_n4(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqIq4XsImpl(4, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmvq_iq4_xs_n8(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmvqIq4XsImpl(8, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
 
 // ---------------------------------------------------------------------------
 // 64x64x64 Zero-Bank-Conflict 8-Wave DP4A MMQ for Prefill (ntok >= 12)
@@ -2626,18 +2710,42 @@ inline fn mmqImpl(
     }
 }
 
-pub export fn mmq_q8_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q8_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_q4_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q4_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_q4_1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q4_1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_q5_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q5_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_q5_1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q5_1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_iq4_nl(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.iq4_nl, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_q2_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q2_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_q3_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q3_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_q4_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q4_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_q5_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q5_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_q6_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.q6_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq_iq4_xs(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmqImpl(.iq4_xs, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
+pub export fn mmq_q8_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q8_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_q4_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q4_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_q4_1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q4_1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_q5_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q5_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_q5_1(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q5_1, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_iq4_nl(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.iq4_nl, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_q2_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q2_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_q3_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q3_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_q4_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q4_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_q5_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q5_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_q6_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.q6_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq_iq4_xs(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmqImpl(.iq4_xs, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
 
 // ---------------------------------------------------------------------------
 // Wide 128x64x64 Single-Buffered DP4A MMQ (halves X activation traffic vs 64x64)
@@ -2883,10 +2991,18 @@ inline fn mmq128Impl(
     }
 }
 
-pub export fn mmq128_q4_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q4_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq128_q6_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q6_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq128_q8_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q8_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
-pub export fn mmq128_q4_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q4_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
+pub export fn mmq128_q4_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmq128Impl(.q4_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq128_q6_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmq128Impl(.q6_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq128_q8_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmq128Impl(.q8_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
+pub export fn mmq128_q4_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
+    mmq128Impl(.q4_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale);
+}
 
 // ---------------------------------------------------------------------------
 // Wave 3 (#7): Two-stage 2-bit coarse-to-fine GPU LM-head pruning

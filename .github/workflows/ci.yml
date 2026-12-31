@@ -49,6 +49,12 @@ jobs:
       - name: Cross-compile for Windows (x86_64-windows AVX2 Vulkan)
         run: zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dvulkan=true -Dstrip=true
 
+      - name: Build zblysk (fast, ROCm Linux gfx1030)
+        run: zig build -Doptimize=fast -Drocm=true -Dstrip=true
+
+      - name: Cross-compile for Windows (x86_64-windows AVX2 ROCm gfx1030)
+        run: zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Drocm=true -Dstrip=true
+
       - name: Run Test Suite
         run: |
           zig build test
