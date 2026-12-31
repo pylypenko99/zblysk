@@ -361,7 +361,7 @@ pub const CpuModel = struct {
                     n_gpu += 1;
                 };
                 if (n_gpu > 0) {
-                    if (rocm_backend.RocmWeights.create(gpa, opts.hip_dll, desc.layers, lb, desc.inv_freq, desc.inv_freq_swa, desc.out_norm, &desc.output)) |rw| {
+                    if (rocm_backend.RocmWeights.create(gpa, opts.hip_dll, desc.layers, lb, desc.inv_freq, desc.inv_freq_swa, desc.out_norm, &desc.output, opts.prune_vocab)) |rw| {
                         rocm_w.ptr = rw;
                         layer_backends_slice = lb;
                     } else |err| {

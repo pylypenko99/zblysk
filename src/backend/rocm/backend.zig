@@ -181,7 +181,10 @@ pub const RocmWeights = if (!enabled) struct {} else struct {
     inv_freq_swa: ?GpuBuf = null,
     out_norm: ?GpuBuf = null,
     output: ?RawGpuMat = null,
+    output_coarse_codes: ?GpuBuf = null,
+    output_coarse_scales: ?GpuBuf = null,
     has_lm_head: bool = false,
+    has_coarse_lm_head: bool = false,
     all_layers_gpu: bool = false,
 
     fn uploadMat(dev: *Device, raw: anytype) !RawGpuMat {
@@ -202,6 +205,7 @@ pub const RocmWeights = if (!enabled) struct {} else struct {
         inv_freq_swa_host: []const f32,
         out_norm_host: []const f32,
         output_raw: anytype,
+        prune_vocab: bool,
     ) !*RocmWeights {
         var n_gpu: usize = 0;
         for (layer_backends) |b| if (b == .rocm) {
@@ -268,7 +272,10 @@ pub const RocmWeights = if (!enabled) struct {} else struct {
 
         var out_norm: ?GpuBuf = null;
         var output_mat: ?RawGpuMat = null;
+        var output_coarse_codes: ?GpuBuf = null;
+        var output_coarse_scales: ?GpuBuf = null;
         var has_lm_head = false;
+        var has_coarse_lm_head = false;
         const all_gpu = (n_gpu == raw_layers.len and n_gpu > 0);
         if (all_gpu and device_mod.supportsQuant(output_raw.typ) and device_mod.supportsCols(output_raw.typ, output_raw.cols)) {
             const need_bytes: u64 = @as(u64, output_raw.rows) * output_raw.row_bytes + @as(u64, out_norm_host.len) * 4;
@@ -279,6 +286,30 @@ pub const RocmWeights = if (!enabled) struct {} else struct {
                         out_norm = on_buf;
                         output_mat = om;
                         has_lm_head = true;
+                        if (prune_vocab and device_mod.supportsCoarseLmHead(om.typ, om.cols, om.rows)) {
+                            const codes_b: usize = om.rows * (om.cols / 32) * 8;
+                            const scales_b: usize = om.rows * 4;
+                            const vram2 = dev.vramInfo();
+                            if (vram2.free > @as(u64, codes_b + scales_b) + (384 << 20)) {
+                                if (dev.allocBuffer(codes_b)) |cb| {
+                                    if (dev.allocBuffer(scales_b)) |sb| {
+                                        if (dev.buildCoarse2Bit(om.typ, om.buf, cb, sb, @intCast(om.rows), @intCast(om.cols))) |_| {
+                                            output_coarse_codes = cb;
+                                            output_coarse_scales = sb;
+                                            has_coarse_lm_head = true;
+                                        } else |_| {
+                                            var tcb = cb;
+                                            var tsb = sb;
+                                            tcb.deinit(dev);
+                                            tsb.deinit(dev);
+                                        }
+                                    } else |_| {
+                                        var tcb = cb;
+                                        tcb.deinit(dev);
+                                    }
+                                } else |_| {}
+                            }
+                        }
                     } else |_| {
                         var tmp = on_buf;
                         tmp.deinit(dev);
@@ -298,13 +329,18 @@ pub const RocmWeights = if (!enabled) struct {} else struct {
             .inv_freq_swa = inv_freq_swa,
             .out_norm = out_norm,
             .output = output_mat,
+            .output_coarse_codes = output_coarse_codes,
+            .output_coarse_scales = output_coarse_scales,
             .has_lm_head = has_lm_head,
+            .has_coarse_lm_head = has_coarse_lm_head,
             .all_layers_gpu = all_gpu,
         };
         return self;
     }
 
     pub fn destroy(self: *RocmWeights, gpa: Allocator) void {
+        if (self.output_coarse_scales) |*b| b.deinit(self.dev);
+        if (self.output_coarse_codes) |*b| b.deinit(self.dev);
         if (self.out_norm) |*b| b.deinit(self.dev);
         if (self.output) |*m| m.buf.deinit(self.dev);
         if (self.inv_freq_swa) |*b| b.deinit(self.dev);
@@ -342,6 +378,9 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
     logits: ?GpuBuf,
     d_pos: ?GpuBuf,
     d_argmax: ?GpuBuf,
+    d_lm_cands: ?GpuBuf,
+    d_lm_vals: ?GpuBuf,
+    kv_q8: bool = false,
 
     // Non-owning aliased views into xn / scratch_a / scratch_b / scratch_q8.
     xn_q8: ?GpuBuf,
@@ -364,10 +403,14 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
     decode_graph_long: device_mod.hipGraphExec_t = null,
     decode_graph_short_argmax: device_mod.hipGraphExec_t = null,
     decode_graph_long_argmax: device_mod.hipGraphExec_t = null,
+    decode_graph_spec: [8]device_mod.hipGraphExec_t = @splat(null),
+    graph_pruned: bool = false,
+    graph_argmax_pruned: bool = false,
 
-    pub fn create(gpa: Allocator, rw: *const RocmWeights, cfg: *const Config, n_attn_layers: usize, ctx: usize, bmax: usize, max_spec_plus1: usize) !*RocmWorkspace {
+    pub fn create(gpa: Allocator, rw: *const RocmWeights, cfg: *const Config, n_attn_layers: usize, ctx: usize, bmax: usize, max_spec_plus1: usize, want_kv_q8: bool) !*RocmWorkspace {
         const dev = rw.dev;
         const max_hd = @max(cfg.head_dim, cfg.effectiveHeadDimSwa());
+        const use_kv_q8 = want_kv_q8 and max_hd <= 256 and max_hd % 64 == 0;
         const max_q_dim = cfg.n_heads * max_hd;
         const max_kv_dim = cfg.n_kv_heads * max_hd;
         const max_ffn_dim = cfg.ffn_dim;
@@ -382,9 +425,10 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
         const att_sz = q_sz;
 
         const xn_q8_sz: usize = if (cfg.dim % 32 == 0) bmax * (cfg.dim / 32) * 40 else 0;
+        const xn_q8_sz_a: usize = std.mem.alignForward(usize, xn_q8_sz, 256);
         const att_q8_sz: usize = if (max_q_dim % 32 == 0) bmax * (max_q_dim / 32) * 40 else 0;
         const hb_q8_sz: usize = if (max_ffn_dim % 32 == 0) bmax * (max_ffn_dim / 32) * 40 else 0;
-        const q8_arena_sz = @max(xn_q8_sz, @max(att_q8_sz, hb_q8_sz));
+        const q8_arena_sz = xn_q8_sz_a + @max(att_q8_sz, hb_q8_sz);
 
         var x = try dev.allocBuffer(bmax * cfg.dim * 4);
         errdefer x.deinit(dev);
@@ -403,10 +447,14 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
         errdefer if (d_pos) |*b| b.deinit(dev);
         var d_argmax: ?GpuBuf = if (rw.has_lm_head) try dev.allocBuffer(2048 + 256) else null;
         errdefer if (d_argmax) |*b| b.deinit(dev);
+        var d_lm_cands: ?GpuBuf = if (rw.has_coarse_lm_head) try dev.allocBuffer(4096 * 4) else null;
+        errdefer if (d_lm_cands) |*b| b.deinit(dev);
+        var d_lm_vals: ?GpuBuf = if (rw.has_coarse_lm_head) try dev.allocBuffer(4096 * 4) else null;
+        errdefer if (d_lm_vals) |*b| b.deinit(dev);
 
         const xn_q8: ?GpuBuf = if (xn_q8_sz > 0) subBuf(scratch_q8.?, 0, xn_q8_sz) else null;
-        const att_q8: ?GpuBuf = if (att_q8_sz > 0) subBuf(scratch_q8.?, 0, att_q8_sz) else null;
-        const hb_q8: ?GpuBuf = if (hb_q8_sz > 0) subBuf(scratch_q8.?, 0, hb_q8_sz) else null;
+        const att_q8: ?GpuBuf = if (att_q8_sz > 0) subBuf(scratch_q8.?, xn_q8_sz_a, att_q8_sz) else null;
+        const hb_q8: ?GpuBuf = if (hb_q8_sz > 0) subBuf(scratch_q8.?, xn_q8_sz_a, hb_q8_sz) else null;
 
         const slot_byte_offsets = try gpa.alloc(usize, @max(1, n_attn_layers));
         errdefer gpa.free(slot_byte_offsets);
@@ -430,7 +478,8 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                         ctx;
                     slot_max_pos[lw.kv_slot] = @intCast(max_pos);
                     slot_byte_offsets[lw.kv_slot] = total_bytes;
-                    total_bytes += std.mem.alignForward(usize, lw.n_kv_heads * max_pos * lw.head_dim * 2, 256);
+                    const row_bytes: usize = if (use_kv_q8) (lw.head_dim / 32) * 36 else lw.head_dim * 2;
+                    total_bytes += std.mem.alignForward(usize, lw.n_kv_heads * max_pos * row_bytes, 256);
                 }
             }
         }
@@ -457,6 +506,9 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
             .logits = logits,
             .d_pos = d_pos,
             .d_argmax = d_argmax,
+            .d_lm_cands = d_lm_cands,
+            .d_lm_vals = d_lm_vals,
+            .kv_q8 = use_kv_q8,
             .xn_q8 = xn_q8,
             .q = subBuf(scratch_a, 0, q_sz),
             .k = subBuf(scratch_a, q_sz_a, k_sz),
@@ -476,10 +528,13 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
     }
 
     pub fn destroy(self: *RocmWorkspace) void {
+        for (&self.decode_graph_spec) |*g| self.dev.graphDestroy(g);
         self.dev.graphDestroy(&self.decode_graph_short);
         self.dev.graphDestroy(&self.decode_graph_long);
         self.dev.graphDestroy(&self.decode_graph_short_argmax);
         self.dev.graphDestroy(&self.decode_graph_long_argmax);
+        if (self.d_lm_vals) |*b| b.deinit(self.dev);
+        if (self.d_lm_cands) |*b| b.deinit(self.dev);
         if (self.d_argmax) |*b| b.deinit(self.dev);
         if (self.d_pos) |*b| b.deinit(self.dev);
         if (self.logits) |*b| b.deinit(self.dev);
@@ -567,9 +622,15 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
         const win32: u32 = if (is_swa) @intCast(cfg.swa_window) else 0;
         const can_fuse_qkv = (lw.head_dim <= 256 and lw.head_dim % 64 == 0 and lw.n_rot == lw.head_dim);
 
-        if (can_fuse_qkv) {
+        if (self.kv_q8 and can_fuse_qkv) {
             if (use_pos_buf) {
-                try dev.qkvNormRopeKvStorePos(self.q, self.k, self.v, lw.q_norm, lw.k_norm, freq_buf, self.k_cache, self.v_cache, slot_off, self.d_pos.?, nh32, nkv32, hd32, slot_max, cfg.eps, cfg.rope_neox, is_swa, lw.has_kv, lw.v_norm);
+                try dev.qkvNormRopeKvStoreQ8Pos(self.q, self.k, self.v, lw.q_norm, lw.k_norm, freq_buf, self.k_cache, self.v_cache, slot_off, self.d_pos.?, nh32, nkv32, hd32, slot_max, nt32, cfg.eps, cfg.rope_neox, is_swa, lw.has_kv, lw.v_norm);
+            } else {
+                try dev.qkvNormRopeKvStoreQ8(self.q, self.k, self.v, lw.q_norm, lw.k_norm, freq_buf, self.k_cache, self.v_cache, slot_off, nh32, nkv32, hd32, slot_max, @intCast(pos0), nt32, cfg.eps, cfg.rope_neox, is_swa, lw.has_kv, lw.v_norm);
+            }
+        } else if (can_fuse_qkv) {
+            if (use_pos_buf) {
+                try dev.qkvNormRopeKvStorePos(self.q, self.k, self.v, lw.q_norm, lw.k_norm, freq_buf, self.k_cache, self.v_cache, slot_off, self.d_pos.?, nh32, nkv32, hd32, slot_max, nt32, cfg.eps, cfg.rope_neox, is_swa, lw.has_kv, lw.v_norm);
             } else {
                 try dev.qkvNormRopeKvStore(self.q, self.k, self.v, lw.q_norm, lw.k_norm, freq_buf, self.k_cache, self.v_cache, slot_off, nh32, nkv32, hd32, slot_max, @intCast(pos0), nt32, cfg.eps, cfg.rope_neox, is_swa, lw.has_kv, lw.v_norm);
             }
@@ -581,10 +642,10 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
             }
             if (use_pos_buf) {
                 const pb = self.d_pos.?;
-                try dev.ropeInplacePos(self.q, freq_buf, pb, hd32, nh32, nrot32, cfg.rope_neox);
+                try dev.ropeInplacePos(self.q, freq_buf, pb, hd32, nh32, nrot32, nt32, cfg.rope_neox);
                 if (lw.has_kv) {
-                    try dev.ropeInplacePos(self.k, freq_buf, pb, hd32, nkv32, nrot32, cfg.rope_neox);
-                    try dev.kvStoreF16Pos(self.k, self.v, self.k_cache, self.v_cache, slot_off, pb, nkv32, hd32, slot_max, is_swa);
+                    try dev.ropeInplacePos(self.k, freq_buf, pb, hd32, nkv32, nrot32, nt32, cfg.rope_neox);
+                    try dev.kvStoreF16Pos(self.k, self.v, self.k_cache, self.v_cache, slot_off, pb, nkv32, hd32, slot_max, nt32, is_swa);
                 }
             } else {
                 try dev.ropeInplace(self.q, freq_buf, hd32, nh32, nrot32, @intCast(pos0), nt32, cfg.rope_neox);
@@ -595,8 +656,14 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
             }
         }
 
-        if (use_pos_buf) {
-            try dev.attnCausalF16Pos(self.q, self.k_cache, self.v_cache, slot_off, self.att, self.d_pos.?, nh32, nkv32, hd32, slot_max, win32, is_swa, lw.attn_scale, use_split_kv, n_splits);
+        if (self.kv_q8 and can_fuse_qkv) {
+            if (use_pos_buf) {
+                try dev.attnCausalQ8Pos(self.q, self.k_cache, self.v_cache, slot_off, self.att, self.d_pos.?, nh32, nkv32, hd32, slot_max, nt32, win32, is_swa, lw.attn_scale, use_split_kv, n_splits);
+            } else {
+                try dev.attnCausalQ8(self.q, self.k_cache, self.v_cache, slot_off, self.att, nh32, nkv32, hd32, slot_max, @intCast(pos0), nt32, win32, is_swa, lw.attn_scale);
+            }
+        } else if (use_pos_buf) {
+            try dev.attnCausalF16Pos(self.q, self.k_cache, self.v_cache, slot_off, self.att, self.d_pos.?, nh32, nkv32, hd32, slot_max, nt32, win32, is_swa, lw.attn_scale, use_split_kv, n_splits);
         } else {
             try dev.attnCausalF16(self.q, self.k_cache, self.v_cache, slot_off, self.att, nh32, nkv32, hd32, slot_max, @intCast(pos0), nt32, win32, is_swa, lw.attn_scale);
         }
@@ -667,19 +734,41 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
         }
     }
 
+    fn enqueueLmHeadPruned(self: *RocmWorkspace, cfg: *const Config, scatter_logits: bool) !void {
+        const dev = self.dev;
+        const on = self.weights.out_norm.?;
+        const om = &(self.weights.output.?);
+        const q8 = self.xn_q8.?;
+        const lbuf = self.logits.?;
+        const cc = self.weights.output_coarse_codes.?;
+        const cs = self.weights.output_coarse_scales.?;
+        const cands = self.d_lm_cands.?;
+        const vals = self.d_lm_vals.?;
+        try dev.rmsnormQ8(self.x, on, self.xn, q8, 0, @intCast(cfg.dim), 1, cfg.eps);
+        if (scatter_logits) try dev.fillNegInf(lbuf, @intCast(cfg.vocab));
+        try dev.lmHeadCoarseTop2(cc, cs, q8, cands, @intCast(om.rows), @intCast(om.cols));
+        try dev.lmHeadFineCands(om.typ, om.buf, q8, cands, vals, lbuf, 4096, @intCast(om.cols), cfg.final_logit_softcapping, scatter_logits);
+    }
+
     pub fn downloadLogits(self: *RocmWorkspace, dst: []f32) !void {
         try self.dev.download(self.logits.?, std.mem.sliceAsBytes(dst));
     }
 
-    /// Full GPU-resident single-token decode with zero-recapture HIP Graphs.
-    pub fn forwardAllGpuDecode(self: *RocmWorkspace, cfg: *const Config, x_host: []const f32, pos0: usize, logits_dst: []f32) !void {
+    /// Full GPU-resident single-token decode with zero-recapture HIP Graphs (+ optional 2-bit LM-head pruning).
+    pub fn forwardAllGpuDecode(self: *RocmWorkspace, cfg: *const Config, x_host: []const f32, pos0: usize, logits_dst: []f32, disable_prune: bool) !void {
         const dev = self.dev;
+        const use_prune = self.weights.has_coarse_lm_head and !disable_prune and self.xn_q8 != null and self.d_lm_cands != null and self.d_lm_vals != null;
         try dev.upload(self.x, std.mem.sliceAsBytes(x_host));
 
         const can_graph = (dev.supportsGraphs() and self.d_pos != null and
             self.xn_q8 != null and self.hb_q8 != null and self.att_q8 != null);
 
         if (can_graph) {
+            if (self.graph_pruned != use_prune) {
+                dev.graphDestroy(&self.decode_graph_short);
+                dev.graphDestroy(&self.decode_graph_long);
+                self.graph_pruned = use_prune;
+            }
             const pos_u32 = [1]u32{@intCast(pos0)};
             try dev.upload(self.d_pos.?, std.mem.sliceAsBytes(&pos_u32));
             const use_split = (pos0 >= 128 and self.max_hd <= 256);
@@ -696,7 +785,8 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                         };
                     }
                     if (cap_ok) {
-                        self.enqueueLmHead(cfg, 0, 1) catch {
+                        const lm_res = if (use_prune) self.enqueueLmHeadPruned(cfg, true) else self.enqueueLmHead(cfg, 0, 1);
+                        lm_res catch {
                             cap_ok = false;
                         };
                     }
@@ -706,7 +796,7 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                             slot.* = ex;
                         } else |_| {
                             for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-                            try self.enqueueLmHead(cfg, 0, 1);
+                            if (use_prune) try self.enqueueLmHeadPruned(cfg, true) else try self.enqueueLmHead(cfg, 0, 1);
                         }
                     } else {
                         if (exec_res) |ex| {
@@ -714,33 +804,39 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                             dev.graphDestroy(&tmp);
                         } else |_| {}
                         for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-                        try self.enqueueLmHead(cfg, 0, 1);
+                        if (use_prune) try self.enqueueLmHeadPruned(cfg, true) else try self.enqueueLmHead(cfg, 0, 1);
                     }
                 } else |_| {
                     for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-                    try self.enqueueLmHead(cfg, 0, 1);
+                    if (use_prune) try self.enqueueLmHeadPruned(cfg, true) else try self.enqueueLmHead(cfg, 0, 1);
                 }
             }
             if (slot.*) |ex| try dev.graphLaunch(ex);
         } else {
             for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-            try self.enqueueLmHead(cfg, 0, 1);
+            if (use_prune) try self.enqueueLmHeadPruned(cfg, true) else try self.enqueueLmHead(cfg, 0, 1);
         }
         try self.downloadLogits(logits_dst);
     }
 
-    /// Full GPU-resident single-token greedy decode with in-graph 2-stage argmax (downloads 4 bytes only).
-    pub fn forwardAllGpuDecodeArgmax(self: *RocmWorkspace, cfg: *const Config, x_host: []const f32, pos0: usize) !u32 {
+    /// Full GPU-resident single-token greedy decode with optional 2-bit LM-head pruning + in-graph argmax (downloads 4 bytes only).
+    pub fn forwardAllGpuDecodeArgmax(self: *RocmWorkspace, cfg: *const Config, x_host: []const f32, pos0: usize, disable_prune: bool) !u32 {
         const dev = self.dev;
         const am_buf = self.d_argmax.?;
         const out_tok_buf = subBuf(am_buf, 2048, 4);
         const vocab32: u32 = @intCast(cfg.vocab);
+        const use_prune = self.weights.has_coarse_lm_head and !disable_prune and self.xn_q8 != null and self.d_lm_cands != null and self.d_lm_vals != null;
         try dev.upload(self.x, std.mem.sliceAsBytes(x_host));
 
         const can_graph = (dev.supportsGraphs() and self.d_pos != null and
             self.xn_q8 != null and self.hb_q8 != null and self.att_q8 != null);
 
         if (can_graph) {
+            if (self.graph_argmax_pruned != use_prune) {
+                dev.graphDestroy(&self.decode_graph_short_argmax);
+                dev.graphDestroy(&self.decode_graph_long_argmax);
+                self.graph_argmax_pruned = use_prune;
+            }
             const pos_u32 = [1]u32{@intCast(pos0)};
             try dev.upload(self.d_pos.?, std.mem.sliceAsBytes(&pos_u32));
             const use_split = (pos0 >= 128 and self.max_hd <= 256);
@@ -757,12 +853,104 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                         };
                     }
                     if (cap_ok) {
-                        self.enqueueLmHead(cfg, 0, 1) catch {
+                        if (use_prune) {
+                            self.enqueueLmHeadPruned(cfg, false) catch {
+                                cap_ok = false;
+                            };
+                            if (cap_ok) {
+                                dev.argmaxF32Indirect(self.d_lm_vals.?, self.d_lm_cands.?, am_buf, out_tok_buf, 4096) catch {
+                                    cap_ok = false;
+                                };
+                            }
+                        } else {
+                            self.enqueueLmHead(cfg, 0, 1) catch {
+                                cap_ok = false;
+                            };
+                            if (cap_ok) {
+                                dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32) catch {
+                                    cap_ok = false;
+                                };
+                            }
+                        }
+                    }
+                    const exec_res = dev.graphEndCapture();
+                    if (cap_ok) {
+                        if (exec_res) |ex| {
+                            slot.* = ex;
+                        } else |_| {
+                            for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+                            if (use_prune) {
+                                try self.enqueueLmHeadPruned(cfg, false);
+                                try dev.argmaxF32Indirect(self.d_lm_vals.?, self.d_lm_cands.?, am_buf, out_tok_buf, 4096);
+                            } else {
+                                try self.enqueueLmHead(cfg, 0, 1);
+                                try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+                            }
+                        }
+                    } else {
+                        if (exec_res) |ex| {
+                            var tmp = ex;
+                            dev.graphDestroy(&tmp);
+                        } else |_| {}
+                        for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+                        if (use_prune) {
+                            try self.enqueueLmHeadPruned(cfg, false);
+                            try dev.argmaxF32Indirect(self.d_lm_vals.?, self.d_lm_cands.?, am_buf, out_tok_buf, 4096);
+                        } else {
+                            try self.enqueueLmHead(cfg, 0, 1);
+                            try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+                        }
+                    }
+                } else |_| {
+                    for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+                    if (use_prune) {
+                        try self.enqueueLmHeadPruned(cfg, false);
+                        try dev.argmaxF32Indirect(self.d_lm_vals.?, self.d_lm_cands.?, am_buf, out_tok_buf, 4096);
+                    } else {
+                        try self.enqueueLmHead(cfg, 0, 1);
+                        try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+                    }
+                }
+            }
+            if (slot.*) |ex| try dev.graphLaunch(ex);
+        } else {
+            for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
+            if (use_prune) {
+                try self.enqueueLmHeadPruned(cfg, false);
+                try dev.argmaxF32Indirect(self.d_lm_vals.?, self.d_lm_cands.?, am_buf, out_tok_buf, 4096);
+            } else {
+                try self.enqueueLmHead(cfg, 0, 1);
+                try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+            }
+        }
+        var tok: [1]u32 = undefined;
+        try dev.download(out_tok_buf, std.mem.sliceAsBytes(&tok));
+        return tok[0];
+    }
+
+    /// Multi-token HIP Graph verify (`nt = 2..9`) for speculative decoding.
+    pub fn forwardAllGpuSpec(self: *RocmWorkspace, cfg: *const Config, x_host: []const f32, nt: usize, pos0: usize, logits_dst: []f32) !void {
+        const dev = self.dev;
+        try dev.upload(self.x, std.mem.sliceAsBytes(x_host));
+        const can_graph = (dev.supportsGraphs() and self.d_pos != null and
+            self.xn_q8 != null and self.hb_q8 != null and self.att_q8 != null and
+            nt >= 2 and nt <= 9);
+
+        if (can_graph) {
+            const pos_u32 = [1]u32{@intCast(pos0)};
+            try dev.upload(self.d_pos.?, std.mem.sliceAsBytes(&pos_u32));
+            const slot = &self.decode_graph_spec[nt - 2];
+            if (slot.* == null) {
+                if (dev.graphBeginCapture()) |_| {
+                    var cap_ok = true;
+                    for (0..self.weights.layers.len) |il| {
+                        self.recordLayerSplits(cfg, il, nt, pos0, true, false, 1) catch {
                             cap_ok = false;
+                            break;
                         };
                     }
                     if (cap_ok) {
-                        dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32) catch {
+                        self.enqueueLmHead(cfg, 0, nt) catch {
                             cap_ok = false;
                         };
                     }
@@ -771,34 +959,28 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                         if (exec_res) |ex| {
                             slot.* = ex;
                         } else |_| {
-                            for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-                            try self.enqueueLmHead(cfg, 0, 1);
-                            try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+                            for (0..self.weights.layers.len) |il| try self.recordLayerSplits(cfg, il, nt, pos0, false, false, 1);
+                            try self.enqueueLmHead(cfg, 0, nt);
                         }
                     } else {
                         if (exec_res) |ex| {
                             var tmp = ex;
                             dev.graphDestroy(&tmp);
                         } else |_| {}
-                        for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-                        try self.enqueueLmHead(cfg, 0, 1);
-                        try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+                        for (0..self.weights.layers.len) |il| try self.recordLayerSplits(cfg, il, nt, pos0, false, false, 1);
+                        try self.enqueueLmHead(cfg, 0, nt);
                     }
                 } else |_| {
-                    for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-                    try self.enqueueLmHead(cfg, 0, 1);
-                    try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+                    for (0..self.weights.layers.len) |il| try self.recordLayerSplits(cfg, il, nt, pos0, false, false, 1);
+                    try self.enqueueLmHead(cfg, 0, nt);
                 }
             }
             if (slot.*) |ex| try dev.graphLaunch(ex);
         } else {
-            for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-            try self.enqueueLmHead(cfg, 0, 1);
-            try dev.argmaxF32(self.logits.?, am_buf, out_tok_buf, vocab32);
+            for (0..self.weights.layers.len) |il| try self.recordLayerSplits(cfg, il, nt, pos0, false, false, 1);
+            try self.enqueueLmHead(cfg, 0, nt);
         }
-        var tok: [1]u32 = undefined;
-        try dev.download(out_tok_buf, std.mem.sliceAsBytes(&tok));
-        return tok[0];
+        try self.downloadLogits(logits_dst);
     }
 };
 
@@ -1072,10 +1254,10 @@ test "ROCm gfx1030 kernels match CPU reference (when AMD HIP GPU present)" {
             var gexec: device_mod.hipGraphExec_t = null;
             defer dev.graphDestroy(&gexec);
             try dev.graphBeginCapture();
-            try dev.ropeInplacePos(dq, df, dpos, hd, nh, hd, true);
-            try dev.ropeInplacePos(dk, df, dpos, hd, nkv, hd, true);
-            try dev.kvStoreF16Pos(dk, dv, dkg, dvg, 0, dpos, nkv, hd, slot_max, false);
-            try dev.attnCausalF16Pos(dq, dkg, dvg, 0, dog, dpos, nh, nkv, hd, slot_max, 0, false, scale, false, 1);
+            try dev.ropeInplacePos(dq, df, dpos, hd, nh, hd, 1, true);
+            try dev.ropeInplacePos(dk, df, dpos, hd, nkv, hd, 1, true);
+            try dev.kvStoreF16Pos(dk, dv, dkg, dvg, 0, dpos, nkv, hd, slot_max, 1, false);
+            try dev.attnCausalF16Pos(dq, dkg, dvg, 0, dog, dpos, nh, nkv, hd, slot_max, 1, 0, false, scale, false, 1);
             gexec = try dev.graphEndCapture();
 
             for (0..4) |pi| {
@@ -1337,7 +1519,7 @@ test "ROCm gfx1030 kernels match CPU reference (when AMD HIP GPU present)" {
             var dout_s = try dev.allocBuffer(sc.nh * sc.hd * 4);
             defer dout_s.deinit(dev);
             try dev.prepareAttnSplitScratch(sc.nh, sc.hd, 16);
-            try dev.attnCausalF16Pos(dq, dkc, dvc, 0, dout_s, dpos, sc.nh, sc.nkv, sc.hd, sm, if (sc.is_swa) swa_w else 0, sc.is_swa, scale_s, true, 16);
+            try dev.attnCausalF16Pos(dq, dkc, dvc, 0, dout_s, dpos, sc.nh, sc.nkv, sc.hd, sm, 1, if (sc.is_swa) swa_w else 0, sc.is_swa, scale_s, true, 16);
             const got = try gpa.alloc(f32, sc.nh * sc.hd);
             defer gpa.free(got);
             try dev.download(dout_s, std.mem.sliceAsBytes(got));
@@ -1657,6 +1839,334 @@ test "ROCm gfx1030 kernels match CPU reference (when AMD HIP GPU present)" {
                     }
                 }
             }
+        }
+    }
+
+    // 11. Wave 3 (#7): Two-stage 2-bit coarse-to-fine GPU LM-head pruning (32768 rows, exact top-1 match)
+    {
+        const rows_lm: u32 = 32768;
+        const cols_lm: u32 = 256;
+        var hx_lm: [cols_lm]f32 = undefined;
+        for (&hx_lm) |*v| v.* = r.floatNorm(f32);
+        var dx_lm = try dev.allocUpload(std.mem.sliceAsBytes(&hx_lm));
+        defer dx_lm.deinit(dev);
+        var dqx_lm = try dev.allocBuffer((cols_lm / 32) * 40);
+        defer dqx_lm.deinit(dev);
+        try dev.quantizeQ8_1(dx_lm, dqx_lm, cols_lm, 1);
+
+        var d_logits_full = try dev.allocBuffer(@as(usize, rows_lm) * 4);
+        defer d_logits_full.deinit(dev);
+        var d_am = try dev.allocBuffer(2048 + 256);
+        defer d_am.deinit(dev);
+        const d_tok = RocmWorkspace.subBuf(d_am, 2048, 4);
+        var d_cands = try dev.allocBuffer(4096 * 4);
+        defer d_cands.deinit(dev);
+        var d_vals = try dev.allocBuffer(4096 * 4);
+        defer d_vals.deinit(dev);
+        var d_codes = try dev.allocBuffer(@as(usize, rows_lm) * (cols_lm / 32) * 8);
+        defer d_codes.deinit(dev);
+        var d_scales = try dev.allocBuffer(@as(usize, rows_lm) * 4);
+        defer d_scales.deinit(dev);
+
+        const putF16 = struct {
+            fn f(dst: []u8, v: f32) void {
+                std.mem.writeInt(u16, dst[0..2], @bitCast(@as(f16, @floatCast(v))), .little);
+            }
+        }.f;
+
+        inline for ([_]GgmlType{ .q6_k, .q4_k, .q8_0 }) |typ| {
+            const l = typ.layout().?;
+            const rb = cols_lm / l.block * l.bytes;
+            const wb = try gpa.alloc(u8, @as(usize, rows_lm) * rb);
+            defer gpa.free(wb);
+            r.bytes(wb);
+            for (0..@as(usize, rows_lm) * (cols_lm / l.block)) |b| {
+                const blk = wb[b * l.bytes ..][0..l.bytes];
+                switch (typ) {
+                    .q8_0 => putF16(blk[0..2], 0.01 + r.float(f32) * 0.03),
+                    .q4_k => {
+                        putF16(blk[0..2], 0.01 + r.float(f32) * 0.03);
+                        putF16(blk[2..4], 0.01 + r.float(f32) * 0.03);
+                    },
+                    .q6_k => putF16(blk[208..210], 0.01 + r.float(f32) * 0.03),
+                    else => unreachable,
+                }
+            }
+            // Plant a strong aligned target row so top-1 is unambiguous (verifies end-to-end 2-bit scoring + fine + indirect argmax)
+            const target_r: usize = 21345;
+            for (0..(cols_lm / l.block)) |b| {
+                const blk = wb[target_r * rb + b * l.bytes ..][0..l.bytes];
+                switch (typ) {
+                    .q8_0 => {
+                        putF16(blk[0..2], 0.25);
+                        for (0..32) |e| {
+                            const s: i8 = if (hx_lm[b * 32 + e] >= 0) 120 else -120;
+                            blk[2 + e] = @bitCast(s);
+                        }
+                    },
+                    .q4_k => {
+                        putF16(blk[0..2], 0.5);
+                        putF16(blk[2..4], 0.0);
+                        @memset(blk[4..16], 0x3F);
+                        for (0..4) |ch| {
+                            for (0..32) |e| {
+                                const lo: u8 = if (hx_lm[ch * 64 + e] >= 0) 15 else 0;
+                                const hi: u8 = if (hx_lm[ch * 64 + 32 + e] >= 0) 15 else 0;
+                                blk[16 + ch * 32 + e] = lo | (hi << 4);
+                            }
+                        }
+                    },
+                    .q6_k => {
+                        putF16(blk[208..210], 0.25);
+                        @memset(blk[192..208], 64);
+                        @memset(blk[128..192], 0);
+                        for (0..2) |half| {
+                            for (0..4) |m| {
+                                const ql_off = half * 64 + (if (m == 1 or m == 3) @as(usize, 32) else 0);
+                                const qh_off = 128 + half * 32;
+                                for (0..32) |e| {
+                                    const pos = hx_lm[half * 128 + m * 32 + e] >= 0;
+                                    const q6: u8 = if (pos) 63 else 0;
+                                    if (m < 2) {
+                                        blk[ql_off + e] = (blk[ql_off + e] & 0xF0) | (q6 & 0x0F);
+                                    } else {
+                                        blk[ql_off + e] = (blk[ql_off + e] & 0x0F) | ((q6 & 0x0F) << 4);
+                                    }
+                                    blk[qh_off + e] |= (q6 >> 4) << @as(u3, @intCast(m * 2));
+                                }
+                            }
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
+            var dw = try dev.allocUpload(wb);
+            defer dw.deinit(dev);
+            try dev.buildCoarse2Bit(typ, dw, d_codes, d_scales, rows_lm, cols_lm);
+            try dev.matvecQ8(typ, dw, dx_lm, dqx_lm, d_logits_full, rows_lm, cols_lm, 1, rows_lm, false, 1.0);
+            try dev.argmaxF32(d_logits_full, d_am, d_tok, rows_lm);
+            var full_tok: [1]u32 = undefined;
+            try dev.download(d_tok, std.mem.sliceAsBytes(&full_tok));
+
+            try dev.lmHeadCoarseTop2(d_codes, d_scales, dqx_lm, d_cands, rows_lm, cols_lm);
+            try dev.lmHeadFineCands(typ, dw, dqx_lm, d_cands, d_vals, d_logits_full, 4096, cols_lm, 0.0, false);
+            try dev.argmaxF32Indirect(d_vals, d_cands, d_am, d_tok, 4096);
+            var pruned_tok: [1]u32 = undefined;
+            try dev.download(d_tok, std.mem.sliceAsBytes(&pruned_tok));
+            try std.testing.expectEqual(@as(u32, @intCast(target_r)), full_tok[0]);
+            try std.testing.expectEqual(full_tok[0], pruned_tok[0]);
+        }
+    }
+
+    // 12. Wave 3 (#8): Quantized GPU Q8_0 KV cache (g=2 hd=256, with & without SWA wraparound)
+    {
+        const cases_q8 = [_]struct { nh: u32, nkv: u32, hd: u32, is_swa: bool }{
+            .{ .nh = 8, .nkv = 4, .hd = 256, .is_swa = false },
+            .{ .nh = 8, .nkv = 4, .hd = 256, .is_swa = true },
+        };
+        const n_tok_q8: u32 = 160;
+        const pos_q8: u32 = 159;
+        const swa_q8: u32 = 96;
+        const sm_q8: u32 = 128;
+        const eps_q8: f32 = 1e-5;
+        for (cases_q8) |sc| {
+            const sm = if (sc.is_swa) sm_q8 else n_tok_q8;
+            const scale_q: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(sc.hd)));
+            const hq = try gpa.alloc(f32, @as(usize, n_tok_q8) * sc.nh * sc.hd);
+            defer gpa.free(hq);
+            const hk = try gpa.alloc(f32, @as(usize, n_tok_q8) * sc.nkv * sc.hd);
+            defer gpa.free(hk);
+            const hv = try gpa.alloc(f32, @as(usize, n_tok_q8) * sc.nkv * sc.hd);
+            defer gpa.free(hv);
+            var hqn: [256]f32 = undefined;
+            var hkn: [256]f32 = undefined;
+            var hf: [128]f32 = undefined;
+            for (hq) |*v| v.* = r.floatNorm(f32) * 0.25;
+            for (hk) |*v| v.* = r.floatNorm(f32) * 0.25;
+            for (hv) |*v| v.* = r.floatNorm(f32) * 0.25;
+            for (&hqn) |*v| v.* = 0.5 + r.float(f32);
+            for (&hkn) |*v| v.* = 0.5 + r.float(f32);
+            for (&hf, 0..) |*v, i| v.* = 1.0 / std.math.pow(f32, 10000.0, @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(sc.hd)));
+
+            var dqn = try dev.allocUpload(std.mem.sliceAsBytes(&hqn));
+            defer dqn.deinit(dev);
+            var dkn = try dev.allocUpload(std.mem.sliceAsBytes(&hkn));
+            defer dkn.deinit(dev);
+            var df = try dev.allocUpload(std.mem.sliceAsBytes(&hf));
+            defer df.deinit(dev);
+
+            const kv_f16_b: usize = @as(usize, sc.nkv) * sm * sc.hd * 2;
+            const kv_q8_b: usize = @as(usize, sc.nkv) * sm * (sc.hd / 32) * 36;
+            var dkc_16 = try dev.allocBuffer(kv_f16_b);
+            defer dkc_16.deinit(dev);
+            var dvc_16 = try dev.allocBuffer(kv_f16_b);
+            defer dvc_16.deinit(dev);
+            var dkc_8 = try dev.allocBuffer(kv_q8_b);
+            defer dkc_8.deinit(dev);
+            var dvc_8 = try dev.allocBuffer(kv_q8_b);
+            defer dvc_8.deinit(dev);
+
+            if (sc.is_swa) {
+                const c1: u32 = 80;
+                const c2: u32 = n_tok_q8 - c1;
+                var dq16_1 = try dev.allocUpload(std.mem.sliceAsBytes(hq[0 .. @as(usize, c1) * sc.nh * sc.hd]));
+                defer dq16_1.deinit(dev);
+                var dq8_1 = try dev.allocUpload(std.mem.sliceAsBytes(hq[0 .. @as(usize, c1) * sc.nh * sc.hd]));
+                defer dq8_1.deinit(dev);
+                var dk1 = try dev.allocUpload(std.mem.sliceAsBytes(hk[0 .. @as(usize, c1) * sc.nkv * sc.hd]));
+                defer dk1.deinit(dev);
+                var dv1 = try dev.allocUpload(std.mem.sliceAsBytes(hv[0 .. @as(usize, c1) * sc.nkv * sc.hd]));
+                defer dv1.deinit(dev);
+                try dev.qkvNormRopeKvStore(dq16_1, dk1, dv1, dqn, dkn, df, dkc_16, dvc_16, 0, sc.nh, sc.nkv, sc.hd, sm, 0, c1, eps_q8, true, true, true, false);
+                try dev.qkvNormRopeKvStoreQ8(dq8_1, dk1, dv1, dqn, dkn, df, dkc_8, dvc_8, 0, sc.nh, sc.nkv, sc.hd, sm, 0, c1, eps_q8, true, true, true, false);
+
+                const qoff = @as(usize, c1) * sc.nh * sc.hd;
+                const koff = @as(usize, c1) * sc.nkv * sc.hd;
+                var dq16_2 = try dev.allocUpload(std.mem.sliceAsBytes(hq[qoff..]));
+                defer dq16_2.deinit(dev);
+                var dq8_2 = try dev.allocUpload(std.mem.sliceAsBytes(hq[qoff..]));
+                defer dq8_2.deinit(dev);
+                var dk2 = try dev.allocUpload(std.mem.sliceAsBytes(hk[koff..]));
+                defer dk2.deinit(dev);
+                var dv2 = try dev.allocUpload(std.mem.sliceAsBytes(hv[koff..]));
+                defer dv2.deinit(dev);
+                try dev.qkvNormRopeKvStore(dq16_2, dk2, dv2, dqn, dkn, df, dkc_16, dvc_16, 0, sc.nh, sc.nkv, sc.hd, sm, c1, c2, eps_q8, true, true, true, false);
+                try dev.qkvNormRopeKvStoreQ8(dq8_2, dk2, dv2, dqn, dkn, df, dkc_8, dvc_8, 0, sc.nh, sc.nkv, sc.hd, sm, c1, c2, eps_q8, true, true, true, false);
+
+                var q_tmp = try gpa.alloc(f32, @as(usize, c2) * sc.nh * sc.hd);
+                defer gpa.free(q_tmp);
+                try dev.download(dq16_2, std.mem.sliceAsBytes(q_tmp));
+                var dql_16 = try dev.allocUpload(std.mem.sliceAsBytes(q_tmp[@as(usize, c2 - 1) * sc.nh * sc.hd ..]));
+                defer dql_16.deinit(dev);
+                try dev.download(dq8_2, std.mem.sliceAsBytes(q_tmp));
+                var dql_8 = try dev.allocUpload(std.mem.sliceAsBytes(q_tmp[@as(usize, c2 - 1) * sc.nh * sc.hd ..]));
+                defer dql_8.deinit(dev);
+
+                var dpos = try dev.allocUpload(std.mem.sliceAsBytes(&[1]u32{pos_q8}));
+                defer dpos.deinit(dev);
+                var do16 = try dev.allocBuffer(sc.nh * sc.hd * 4);
+                defer do16.deinit(dev);
+                var do8 = try dev.allocBuffer(sc.nh * sc.hd * 4);
+                defer do8.deinit(dev);
+                try dev.prepareAttnSplitScratch(sc.nh, sc.hd, 16);
+                try dev.attnCausalF16Pos(dql_16, dkc_16, dvc_16, 0, do16, dpos, sc.nh, sc.nkv, sc.hd, sm, 1, swa_q8, true, scale_q, true, 16);
+                try dev.attnCausalQ8Pos(dql_8, dkc_8, dvc_8, 0, do8, dpos, sc.nh, sc.nkv, sc.hd, sm, 1, swa_q8, true, scale_q, true, 16);
+                const g16 = try gpa.alloc(f32, sc.nh * sc.hd);
+                defer gpa.free(g16);
+                const g8 = try gpa.alloc(f32, sc.nh * sc.hd);
+                defer gpa.free(g8);
+                try dev.download(do16, std.mem.sliceAsBytes(g16));
+                try dev.download(do8, std.mem.sliceAsBytes(g8));
+                for (g16, g8) |a, b| try std.testing.expectApproxEqAbs(a, b, 2e-2);
+            } else {
+                var dq_16 = try dev.allocUpload(std.mem.sliceAsBytes(hq));
+                defer dq_16.deinit(dev);
+                var dq_8 = try dev.allocUpload(std.mem.sliceAsBytes(hq));
+                defer dq_8.deinit(dev);
+                var dk = try dev.allocUpload(std.mem.sliceAsBytes(hk));
+                defer dk.deinit(dev);
+                var dv = try dev.allocUpload(std.mem.sliceAsBytes(hv));
+                defer dv.deinit(dev);
+                try dev.qkvNormRopeKvStore(dq_16, dk, dv, dqn, dkn, df, dkc_16, dvc_16, 0, sc.nh, sc.nkv, sc.hd, sm, 0, n_tok_q8, eps_q8, true, false, true, false);
+                try dev.qkvNormRopeKvStoreQ8(dq_8, dk, dv, dqn, dkn, df, dkc_8, dvc_8, 0, sc.nh, sc.nkv, sc.hd, sm, 0, n_tok_q8, eps_q8, true, false, true, false);
+                const q_tmp = try gpa.alloc(f32, @as(usize, n_tok_q8) * sc.nh * sc.hd);
+                defer gpa.free(q_tmp);
+                try dev.download(dq_16, std.mem.sliceAsBytes(q_tmp));
+                var dql_16 = try dev.allocUpload(std.mem.sliceAsBytes(q_tmp[@as(usize, pos_q8) * sc.nh * sc.hd ..]));
+                defer dql_16.deinit(dev);
+                try dev.download(dq_8, std.mem.sliceAsBytes(q_tmp));
+                var dql_8 = try dev.allocUpload(std.mem.sliceAsBytes(q_tmp[@as(usize, pos_q8) * sc.nh * sc.hd ..]));
+                defer dql_8.deinit(dev);
+
+                var dpos = try dev.allocUpload(std.mem.sliceAsBytes(&[1]u32{pos_q8}));
+                defer dpos.deinit(dev);
+                var do16 = try dev.allocBuffer(sc.nh * sc.hd * 4);
+                defer do16.deinit(dev);
+                var do8 = try dev.allocBuffer(sc.nh * sc.hd * 4);
+                defer do8.deinit(dev);
+                try dev.prepareAttnSplitScratch(sc.nh, sc.hd, 16);
+                try dev.attnCausalF16Pos(dql_16, dkc_16, dvc_16, 0, do16, dpos, sc.nh, sc.nkv, sc.hd, sm, 1, 0, false, scale_q, true, 16);
+                try dev.attnCausalQ8Pos(dql_8, dkc_8, dvc_8, 0, do8, dpos, sc.nh, sc.nkv, sc.hd, sm, 1, 0, false, scale_q, true, 16);
+                const g16 = try gpa.alloc(f32, sc.nh * sc.hd);
+                defer gpa.free(g16);
+                const g8 = try gpa.alloc(f32, sc.nh * sc.hd);
+                defer gpa.free(g8);
+                try dev.download(do16, std.mem.sliceAsBytes(g16));
+                try dev.download(do8, std.mem.sliceAsBytes(g8));
+                for (g16, g8) |a, b| try std.testing.expectApproxEqAbs(a, b, 2e-2);
+            }
+        }
+    }
+
+    // 13. Wave 3 (#9): Multi-token HIP Graph verify (nt=4, pos=0,4,8) vs eager nt=4
+    if (dev.supportsGraphs()) {
+        const nh: u32 = 4;
+        const nkv: u32 = 2;
+        const hd: u32 = 64;
+        const nt_s: u32 = 4;
+        const sm: u32 = 32;
+        const kv_b: usize = @as(usize, nkv) * sm * hd * 2;
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        var inv_f: [hd / 2]f32 = undefined;
+        for (&inv_f, 0..) |*f, i| f.* = @floatCast(std.math.pow(f64, 10000.0, -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(hd))));
+        var df = try dev.allocUpload(std.mem.sliceAsBytes(&inv_f));
+        defer df.deinit(dev);
+        var dq = try dev.allocBuffer(nt_s * nh * hd * 4);
+        defer dq.deinit(dev);
+        var dk = try dev.allocBuffer(nt_s * nkv * hd * 4);
+        defer dk.deinit(dev);
+        var dv = try dev.allocBuffer(nt_s * nkv * hd * 4);
+        defer dv.deinit(dev);
+        var dkg = try dev.allocBuffer(kv_b);
+        defer dkg.deinit(dev);
+        var dvg = try dev.allocBuffer(kv_b);
+        defer dvg.deinit(dev);
+        var dke = try dev.allocBuffer(kv_b);
+        defer dke.deinit(dev);
+        var dve = try dev.allocBuffer(kv_b);
+        defer dve.deinit(dev);
+        var dog = try dev.allocBuffer(nt_s * nh * hd * 4);
+        defer dog.deinit(dev);
+        var doe = try dev.allocBuffer(nt_s * nh * hd * 4);
+        defer doe.deinit(dev);
+        var dpos = try dev.allocBuffer(4);
+        defer dpos.deinit(dev);
+
+        var gexec: device_mod.hipGraphExec_t = null;
+        defer dev.graphDestroy(&gexec);
+        try dev.graphBeginCapture();
+        try dev.qkvNormRopeKvStorePos(dq, dk, dv, null, null, df, dkg, dvg, 0, dpos, nh, nkv, hd, sm, nt_s, 1e-5, true, false, true, false);
+        try dev.attnCausalF16Pos(dq, dkg, dvg, 0, dog, dpos, nh, nkv, hd, sm, nt_s, 0, false, scale, false, 1);
+        gexec = try dev.graphEndCapture();
+
+        for ([_]u32{ 0, 4, 8 }) |p0| {
+            const hq = try gpa.alloc(f32, nt_s * nh * hd);
+            defer gpa.free(hq);
+            const hk = try gpa.alloc(f32, nt_s * nkv * hd);
+            defer gpa.free(hk);
+            const hv = try gpa.alloc(f32, nt_s * nkv * hd);
+            defer gpa.free(hv);
+            for (hq) |*v| v.* = r.floatNorm(f32) * 0.25;
+            for (hk) |*v| v.* = r.floatNorm(f32) * 0.25;
+            for (hv) |*v| v.* = r.floatNorm(f32) * 0.25;
+            try dev.upload(dpos, std.mem.sliceAsBytes(&[1]u32{p0}));
+            try dev.upload(dq, std.mem.sliceAsBytes(hq));
+            try dev.upload(dk, std.mem.sliceAsBytes(hk));
+            try dev.upload(dv, std.mem.sliceAsBytes(hv));
+            try dev.graphLaunch(gexec);
+            const og = try gpa.alloc(f32, nt_s * nh * hd);
+            defer gpa.free(og);
+            try dev.download(dog, std.mem.sliceAsBytes(og));
+
+            try dev.upload(dq, std.mem.sliceAsBytes(hq));
+            try dev.upload(dk, std.mem.sliceAsBytes(hk));
+            try dev.upload(dv, std.mem.sliceAsBytes(hv));
+            try dev.qkvNormRopeKvStore(dq, dk, dv, null, null, df, dke, dve, 0, nh, nkv, hd, sm, p0, nt_s, 1e-5, true, false, true, false);
+            try dev.attnCausalF16(dq, dke, dve, 0, doe, nh, nkv, hd, sm, p0, nt_s, 0, false, scale);
+            const oe = try gpa.alloc(f32, nt_s * nh * hd);
+            defer gpa.free(oe);
+            try dev.download(doe, std.mem.sliceAsBytes(oe));
+            for (og, oe) |a, b| try std.testing.expectApproxEqAbs(b, a, 1e-4);
         }
     }
 }

@@ -244,7 +244,12 @@ fn forwardBatchRocm(
 
     // Zero-recapture HIP Graph decode fast path for full-GPU single-token generation.
     if (rw.all_layers_gpu and rw.has_lm_head and nt == 1 and n_logits == 1 and !trace.enabled) {
-        try rocm_ws.forwardAllGpuDecode(c, s.ws.x[0..c.dim], pos0, CpuBackend.logitsMut(&s.ws, 1, c.vocab));
+        try rocm_ws.forwardAllGpuDecode(c, s.ws.x[0..c.dim], pos0, CpuBackend.logitsMut(&s.ws, 1, c.vocab), s.disable_prune);
+        return;
+    }
+    // Multi-token HIP Graph verify fast path for speculative decoding (`nt = 2..max_spec+1`).
+    if (rw.all_layers_gpu and rw.has_lm_head and nt >= 2 and nt <= max_spec + 1 and n_logits == nt and !trace.enabled) {
+        try rocm_ws.forwardAllGpuSpec(c, s.ws.x[0 .. nt * c.dim], nt, pos0, CpuBackend.logitsMut(&s.ws, nt, c.vocab));
         return;
     }
 
@@ -335,7 +340,7 @@ pub const State = struct {
         errdefer rocm_ws.deinit();
         if (rocm_backend.enabled) {
             if (model.rocm_weights.ptr) |rw| {
-                rocm_ws.ptr = try rocm_backend.RocmWorkspace.create(gpa, rw, &model.cfg, model.n_attn_layers, ctx, ws.bmax, max_spec + 1);
+                rocm_ws.ptr = try rocm_backend.RocmWorkspace.create(gpa, rw, &model.cfg, model.n_attn_layers, ctx, ws.bmax, max_spec + 1, cache_type == .q8_0);
             }
         }
 
@@ -456,7 +461,7 @@ pub const State = struct {
             if (s.supportsGpuGreedy()) {
                 const rocm_ws = s.rocm_ws.ptr.?;
                 CpuBackend.embedTokens(&s.ws, s.model, &.{tok});
-                const next_tok = try rocm_ws.forwardAllGpuDecodeArgmax(&s.model.cfg, s.ws.x[0..s.model.cfg.dim], s.pos);
+                const next_tok = try rocm_ws.forwardAllGpuDecodeArgmax(&s.model.cfg, s.ws.x[0..s.model.cfg.dim], s.pos, s.disable_prune);
                 s.pos += 1;
                 return next_tok;
             }

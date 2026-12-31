@@ -275,6 +275,23 @@ const Kernels = struct {
     mmq128_q6_k: hipFunction_t,
     mmq128_q8_0: hipFunction_t,
     mmq128_q4_0: hipFunction_t,
+    build_coarse_2bit_q6_k: hipFunction_t,
+    build_coarse_2bit_q4_k: hipFunction_t,
+    build_coarse_2bit_q8_0: hipFunction_t,
+    lm_head_coarse_top2: hipFunction_t,
+    lm_head_fine_cands_q6_k: hipFunction_t,
+    lm_head_fine_cands_q4_k: hipFunction_t,
+    lm_head_fine_cands_q8_0: hipFunction_t,
+    fill_neg_inf: hipFunction_t,
+    argmax_stage2_indirect: hipFunction_t,
+    qkv_norm_rope_kv_store_q8: hipFunction_t,
+    qkv_norm_rope_kv_store_q8_pos: hipFunction_t,
+    attn_causal_q8: hipFunction_t,
+    attn_causal_q8_pos: hipFunction_t,
+    attn_split_q8: hipFunction_t,
+    attn_split_q8_pos: hipFunction_t,
+    attn_split_q8_g2_d256: hipFunction_t,
+    attn_split_q8_g2_d256_pos: hipFunction_t,
 
     fn load(api: *const Api, mod: hipModule_t) !Kernels {
         var k: Kernels = undefined;
@@ -309,6 +326,15 @@ pub fn supportsFusedGateUp(typ: GgmlType, cols: usize, rows: usize) bool {
     return switch (typ) {
         .q4_k, .q6_k => cols % 256 == 0,
         .q8_0, .q4_0 => cols % 32 == 0,
+        else => false,
+    };
+}
+
+pub fn supportsCoarseLmHead(typ: GgmlType, cols: usize, rows: usize) bool {
+    if (rows < 32768 or cols % 32 != 0) return false;
+    return switch (typ) {
+        .q6_k, .q4_k => cols % 256 == 0,
+        .q8_0 => true,
         else => false,
     };
 }
@@ -729,6 +755,85 @@ pub const Device = struct {
         }
     }
 
+    pub fn argmaxF32Indirect(self: *const Device, vals: GpuBuf, map_cands: GpuBuf, scratch_2048: GpuBuf, out_tok_u32: GpuBuf, n: u32) !void {
+        const n_blocks: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (n + 1023) / 1024));
+        var pl = vals.ptr;
+        var pvals = scratch_2048.ptr;
+        var pidxs: ?*anyopaque = @ptrFromInt(@intFromPtr(scratch_2048.ptr.?) + 1024);
+        var pn = n;
+        var pnb = n_blocks;
+        {
+            var params = [_]?*anyopaque{ @ptrCast(&pl), @ptrCast(&pvals), @ptrCast(&pidxs), @ptrCast(&pn), @ptrCast(&pnb) };
+            if (self.api.moduleLaunchKernel(self.kernels.argmax_stage1, n_blocks, 1, 1, 32, 8, 1, 0, self.stream, &params, null) != 0)
+                return error.HipLaunchFailed;
+        }
+        var pmap = map_cands.ptr;
+        var pout = out_tok_u32.ptr;
+        {
+            var params = [_]?*anyopaque{ @ptrCast(&pvals), @ptrCast(&pidxs), @ptrCast(&pmap), @ptrCast(&pout), @ptrCast(&pnb) };
+            if (self.api.moduleLaunchKernel(self.kernels.argmax_stage2_indirect, 1, 1, 1, 32, 8, 1, 0, self.stream, &params, null) != 0)
+                return error.HipLaunchFailed;
+        }
+    }
+
+    pub fn buildCoarse2Bit(self: *const Device, typ: GgmlType, w: GpuBuf, out_codes: GpuBuf, out_scales: GpuBuf, rows: u32, cols: u32) !void {
+        const k = switch (typ) {
+            .q6_k => self.kernels.build_coarse_2bit_q6_k,
+            .q4_k => self.kernels.build_coarse_2bit_q4_k,
+            .q8_0 => self.kernels.build_coarse_2bit_q8_0,
+            else => return error.UnsupportedGpuType,
+        };
+        var pw = w.ptr;
+        var pc = out_codes.ptr;
+        var ps = out_scales.ptr;
+        var pr = rows;
+        var pco = cols;
+        var params = [_]?*anyopaque{ @ptrCast(&pw), @ptrCast(&pc), @ptrCast(&ps), @ptrCast(&pr), @ptrCast(&pco) };
+        if (self.api.moduleLaunchKernel(k, (rows + 7) / 8, 1, 1, 32, 8, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
+    pub fn lmHeadCoarseTop2(self: *const Device, coarse_codes: GpuBuf, coarse_scales: GpuBuf, qx: GpuBuf, out_cands: GpuBuf, rows: u32, cols: u32) !void {
+        var pc = coarse_codes.ptr;
+        var ps = coarse_scales.ptr;
+        var pq = qx.ptr;
+        var po = out_cands.ptr;
+        var pr = rows;
+        var pco = cols;
+        var params = [_]?*anyopaque{ @ptrCast(&pc), @ptrCast(&ps), @ptrCast(&pq), @ptrCast(&po), @ptrCast(&pr), @ptrCast(&pco) };
+        if (self.api.moduleLaunchKernel(self.kernels.lm_head_coarse_top2, 256, 1, 1, 32, 8, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
+    pub fn lmHeadFineCands(self: *const Device, typ: GgmlType, w: GpuBuf, qx: GpuBuf, cands: GpuBuf, out_vals: GpuBuf, out_logits: GpuBuf, n_cands: u32, cols: u32, softcap: f32, scatter_logits: bool) !void {
+        const k = switch (typ) {
+            .q6_k => self.kernels.lm_head_fine_cands_q6_k,
+            .q4_k => self.kernels.lm_head_fine_cands_q4_k,
+            .q8_0 => self.kernels.lm_head_fine_cands_q8_0,
+            else => return error.UnsupportedGpuType,
+        };
+        var pw = w.ptr;
+        var pq = qx.ptr;
+        var pca = cands.ptr;
+        var pv = out_vals.ptr;
+        var pl = out_logits.ptr;
+        var pnc = n_cands;
+        var pco = cols;
+        var psc = softcap;
+        var psl: u32 = @intFromBool(scatter_logits);
+        var params = [_]?*anyopaque{ @ptrCast(&pw), @ptrCast(&pq), @ptrCast(&pca), @ptrCast(&pv), @ptrCast(&pl), @ptrCast(&pnc), @ptrCast(&pco), @ptrCast(&psc), @ptrCast(&psl) };
+        if (self.api.moduleLaunchKernel(k, (n_cands + 7) / 8, 1, 1, 32, 8, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
+    pub fn fillNegInf(self: *const Device, dst: GpuBuf, n: u32) !void {
+        var pd = dst.ptr;
+        var pn = n;
+        var params = [_]?*anyopaque{ @ptrCast(&pd), @ptrCast(&pn) };
+        if (self.api.moduleLaunchKernel(self.kernels.fill_neg_inf, (n + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
     pub fn ropeInplace(self: *const Device, v: GpuBuf, inv_freq: GpuBuf, head_dim: u32, n_heads: u32, n_rot: u32, pos0: u32, ntok: u32, neox: bool) !void {
         var pv = v.ptr;
         var pf = inv_freq.ptr;
@@ -742,7 +847,7 @@ pub const Device = struct {
             return error.HipLaunchFailed;
     }
 
-    pub fn ropeInplacePos(self: *const Device, v: GpuBuf, inv_freq: GpuBuf, pos_buf: GpuBuf, head_dim: u32, n_heads: u32, n_rot: u32, neox: bool) !void {
+    pub fn ropeInplacePos(self: *const Device, v: GpuBuf, inv_freq: GpuBuf, pos_buf: GpuBuf, head_dim: u32, n_heads: u32, n_rot: u32, ntok: u32, neox: bool) !void {
         var pv = v.ptr;
         var pf = inv_freq.ptr;
         var ppos = pos_buf.ptr;
@@ -751,7 +856,7 @@ pub const Device = struct {
         var pnr = n_rot;
         var pnx: u32 = @intFromBool(neox);
         var params = [_]?*anyopaque{ @ptrCast(&pv), @ptrCast(&pf), @ptrCast(&ppos), @ptrCast(&phd), @ptrCast(&pnh), @ptrCast(&pnr), @ptrCast(&pnx) };
-        if (self.api.moduleLaunchKernel(self.kernels.rope_inplace_pos, n_heads, 1, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
+        if (self.api.moduleLaunchKernel(self.kernels.rope_inplace_pos, n_heads, ntok, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
             return error.HipLaunchFailed;
     }
 
@@ -770,7 +875,7 @@ pub const Device = struct {
             return error.HipLaunchFailed;
     }
 
-    pub fn kvStoreF16Pos(self: *const Device, k_in: GpuBuf, v_in: GpuBuf, k_cache: GpuBuf, v_cache: GpuBuf, slot_byte_off: usize, pos_buf: GpuBuf, n_kv: u32, head_dim: u32, slot_max_pos: u32, is_swa: bool) !void {
+    pub fn kvStoreF16Pos(self: *const Device, k_in: GpuBuf, v_in: GpuBuf, k_cache: GpuBuf, v_cache: GpuBuf, slot_byte_off: usize, pos_buf: GpuBuf, n_kv: u32, head_dim: u32, slot_max_pos: u32, ntok: u32, is_swa: bool) !void {
         var pki = k_in.ptr;
         var pvi = v_in.ptr;
         var pkc: ?*anyopaque = @ptrFromInt(@intFromPtr(k_cache.ptr.?) + slot_byte_off);
@@ -781,7 +886,7 @@ pub const Device = struct {
         var pmc = slot_max_pos;
         var psw: u32 = @intFromBool(is_swa);
         var params = [_]?*anyopaque{ @ptrCast(&pki), @ptrCast(&pvi), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&ppos), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&psw) };
-        if (self.api.moduleLaunchKernel(self.kernels.kv_store_f16_pos, n_kv, 1, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
+        if (self.api.moduleLaunchKernel(self.kernels.kv_store_f16_pos, n_kv, ntok, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
             return error.HipLaunchFailed;
     }
 
@@ -850,6 +955,7 @@ pub const Device = struct {
         n_kv: u32,
         head_dim: u32,
         slot_max_pos: u32,
+        ntok: u32,
         eps: f32,
         neox: bool,
         is_swa: bool,
@@ -878,7 +984,105 @@ pub const Device = struct {
         var phvn: u32 = @intFromBool(has_v_norm);
         const gx: u32 = n_heads + (if (has_kv) n_kv else 0);
         var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pk), @ptrCast(&pv), @ptrCast(&pqn), @ptrCast(&pkn), @ptrCast(&pfr), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&ppos), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&pe), @ptrCast(&pnx), @ptrCast(&psw), @ptrCast(&phkv), @ptrCast(&phqn), @ptrCast(&phkn), @ptrCast(&phvn) };
-        if (self.api.moduleLaunchKernel(self.kernels.qkv_norm_rope_kv_store_pos, gx, 1, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
+        if (self.api.moduleLaunchKernel(self.kernels.qkv_norm_rope_kv_store_pos, gx, ntok, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
+    pub fn qkvNormRopeKvStoreQ8(
+        self: *const Device,
+        q: GpuBuf,
+        k_in: GpuBuf,
+        v_in: GpuBuf,
+        q_norm: ?GpuBuf,
+        k_norm: ?GpuBuf,
+        inv_freq: GpuBuf,
+        k_cache: GpuBuf,
+        v_cache: GpuBuf,
+        slot_byte_off: usize,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        slot_max_pos: u32,
+        pos0: u32,
+        ntok: u32,
+        eps: f32,
+        neox: bool,
+        is_swa: bool,
+        has_kv: bool,
+        has_v_norm: bool,
+    ) !void {
+        var pq = q.ptr;
+        var pk = k_in.ptr;
+        var pv = v_in.ptr;
+        var pqn = if (q_norm) |b| b.ptr else q.ptr;
+        var pkn = if (k_norm) |b| b.ptr else k_in.ptr;
+        var pfr = inv_freq.ptr;
+        var pkc: ?*anyopaque = @ptrFromInt(@intFromPtr(k_cache.ptr.?) + slot_byte_off);
+        var pvc: ?*anyopaque = @ptrFromInt(@intFromPtr(v_cache.ptr.?) + slot_byte_off);
+        var pnh = n_heads;
+        var pnkv = n_kv;
+        var phd = head_dim;
+        var pmc = slot_max_pos;
+        var p0 = pos0;
+        var pe = eps;
+        var pnx: u32 = @intFromBool(neox);
+        var psw: u32 = @intFromBool(is_swa);
+        var phkv: u32 = @intFromBool(has_kv);
+        var phqn: u32 = @intFromBool(q_norm != null);
+        var phkn: u32 = @intFromBool(k_norm != null);
+        var phvn: u32 = @intFromBool(has_v_norm);
+        const gx: u32 = n_heads + (if (has_kv) n_kv else 0);
+        var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pk), @ptrCast(&pv), @ptrCast(&pqn), @ptrCast(&pkn), @ptrCast(&pfr), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&p0), @ptrCast(&pe), @ptrCast(&pnx), @ptrCast(&psw), @ptrCast(&phkv), @ptrCast(&phqn), @ptrCast(&phkn), @ptrCast(&phvn) };
+        if (self.api.moduleLaunchKernel(self.kernels.qkv_norm_rope_kv_store_q8, gx, ntok, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
+    pub fn qkvNormRopeKvStoreQ8Pos(
+        self: *const Device,
+        q: GpuBuf,
+        k_in: GpuBuf,
+        v_in: GpuBuf,
+        q_norm: ?GpuBuf,
+        k_norm: ?GpuBuf,
+        inv_freq: GpuBuf,
+        k_cache: GpuBuf,
+        v_cache: GpuBuf,
+        slot_byte_off: usize,
+        pos_buf: GpuBuf,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        slot_max_pos: u32,
+        ntok: u32,
+        eps: f32,
+        neox: bool,
+        is_swa: bool,
+        has_kv: bool,
+        has_v_norm: bool,
+    ) !void {
+        var pq = q.ptr;
+        var pk = k_in.ptr;
+        var pv = v_in.ptr;
+        var pqn = if (q_norm) |b| b.ptr else q.ptr;
+        var pkn = if (k_norm) |b| b.ptr else k_in.ptr;
+        var pfr = inv_freq.ptr;
+        var pkc: ?*anyopaque = @ptrFromInt(@intFromPtr(k_cache.ptr.?) + slot_byte_off);
+        var pvc: ?*anyopaque = @ptrFromInt(@intFromPtr(v_cache.ptr.?) + slot_byte_off);
+        var ppos = pos_buf.ptr;
+        var pnh = n_heads;
+        var pnkv = n_kv;
+        var phd = head_dim;
+        var pmc = slot_max_pos;
+        var pe = eps;
+        var pnx: u32 = @intFromBool(neox);
+        var psw: u32 = @intFromBool(is_swa);
+        var phkv: u32 = @intFromBool(has_kv);
+        var phqn: u32 = @intFromBool(q_norm != null);
+        var phkn: u32 = @intFromBool(k_norm != null);
+        var phvn: u32 = @intFromBool(has_v_norm);
+        const gx: u32 = n_heads + (if (has_kv) n_kv else 0);
+        var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pk), @ptrCast(&pv), @ptrCast(&pqn), @ptrCast(&pkn), @ptrCast(&pfr), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&ppos), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&pe), @ptrCast(&pnx), @ptrCast(&psw), @ptrCast(&phkv), @ptrCast(&phqn), @ptrCast(&phkn), @ptrCast(&phvn) };
+        if (self.api.moduleLaunchKernel(self.kernels.qkv_norm_rope_kv_store_q8_pos, gx, ntok, 1, 32, 1, 1, 0, self.stream, &params, null) != 0)
             return error.HipLaunchFailed;
     }
 
@@ -993,6 +1197,7 @@ pub const Device = struct {
         n_kv: u32,
         head_dim: u32,
         slot_max_pos: u32,
+        ntok: u32,
         swa_window: u32,
         is_swa: bool,
         scale: f32,
@@ -1012,7 +1217,7 @@ pub const Device = struct {
         var psw: u32 = @intFromBool(is_swa);
         var psc = scale;
 
-        if (use_split_kv and head_dim <= 256) {
+        if (use_split_kv and ntok == 1 and head_dim <= 256) {
             const n_slots = @as(usize, n_splits) * @as(usize, n_heads);
             const po_bytes = n_slots * @as(usize, head_dim) * 4;
             const ml_off = std.mem.alignForward(usize, po_bytes, 64);
@@ -1048,12 +1253,141 @@ pub const Device = struct {
 
         const k_fn = if (head_dim > 256) self.kernels.attn_causal_f16_d512_pos else self.kernels.attn_causal_f16_pos;
         var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&po), @ptrCast(&ppos), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&pwin), @ptrCast(&psw), @ptrCast(&psc) };
-        if (self.api.moduleLaunchKernel(k_fn, n_heads, 1, 1, 32, 4, 1, 0, self.stream, &params, null) != 0)
+        if (self.api.moduleLaunchKernel(k_fn, n_heads, ntok, 1, 32, 4, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
+    pub fn attnCausalQ8(
+        self: *Device,
+        q: GpuBuf,
+        k_cache: GpuBuf,
+        v_cache: GpuBuf,
+        slot_byte_off: usize,
+        out: GpuBuf,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        slot_max_pos: u32,
+        pos0: u32,
+        ntok: u32,
+        swa_window: u32,
+        is_swa: bool,
+        scale: f32,
+    ) !void {
+        var pq = q.ptr;
+        var pkc: ?*anyopaque = @ptrFromInt(@intFromPtr(k_cache.ptr.?) + slot_byte_off);
+        var pvc: ?*anyopaque = @ptrFromInt(@intFromPtr(v_cache.ptr.?) + slot_byte_off);
+        var po = out.ptr;
+        var pnh = n_heads;
+        var pnkv = n_kv;
+        var phd = head_dim;
+        var pmc = slot_max_pos;
+        var p0 = pos0;
+        var pnt = ntok;
+        var pwin = swa_window;
+        var psw: u32 = @intFromBool(is_swa);
+        var psc = scale;
+
+        const max_np = pos0 + ntok;
+        const eff_len = if (swa_window > 0 and max_np > swa_window) swa_window else max_np;
+        if (ntok <= 4 and eff_len >= 128) {
+            const n_splits: u32 = @min(@as(u32, 8), @max(@as(u32, 2), eff_len / 64));
+            const n_slots = @as(usize, n_splits) * @as(usize, ntok) * @as(usize, n_heads);
+            const po_bytes = n_slots * @as(usize, head_dim) * 4;
+            const ml_off = std.mem.alignForward(usize, po_bytes, 64);
+            try self.ensureScratch(&self.attn_split_buf, ml_off + n_slots * 2 * 4);
+            var p_part_o = self.attn_split_buf.ptr;
+            var p_part_ml: ?*anyopaque = @ptrFromInt(@intFromPtr(self.attn_split_buf.ptr.?) + ml_off);
+            var pns = n_splits;
+            {
+                var split_k = self.kernels.attn_split_q8;
+                var gx: u32 = n_heads;
+                if (n_kv > 0 and n_heads % n_kv == 0 and (n_heads / n_kv) >= 2 and head_dim <= 256) {
+                    split_k = self.kernels.attn_split_q8_g2_d256;
+                    gx = n_kv * (((n_heads / n_kv) + 1) / 2);
+                }
+                var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&p_part_o), @ptrCast(&p_part_ml), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&p0), @ptrCast(&pnt), @ptrCast(&pwin), @ptrCast(&psw), @ptrCast(&pns), @ptrCast(&psc) };
+                if (self.api.moduleLaunchKernel(split_k, gx, ntok, n_splits, 32, 4, 1, 0, self.stream, &params, null) != 0)
+                    return error.HipLaunchFailed;
+            }
+            {
+                var params = [_]?*anyopaque{ @ptrCast(&p_part_o), @ptrCast(&p_part_ml), @ptrCast(&po), @ptrCast(&pnh), @ptrCast(&phd), @ptrCast(&pnt), @ptrCast(&pns) };
+                if (self.api.moduleLaunchKernel(self.kernels.attn_split_join, n_heads, ntok, 1, 256, 1, 1, 0, self.stream, &params, null) != 0)
+                    return error.HipLaunchFailed;
+            }
+            return;
+        }
+        var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&po), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&p0), @ptrCast(&pwin), @ptrCast(&psw), @ptrCast(&psc) };
+        if (self.api.moduleLaunchKernel(self.kernels.attn_causal_q8, n_heads, ntok, 1, 32, 4, 1, 0, self.stream, &params, null) != 0)
+            return error.HipLaunchFailed;
+    }
+
+    pub fn attnCausalQ8Pos(
+        self: *Device,
+        q: GpuBuf,
+        k_cache: GpuBuf,
+        v_cache: GpuBuf,
+        slot_byte_off: usize,
+        out: GpuBuf,
+        pos_buf: GpuBuf,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        slot_max_pos: u32,
+        ntok: u32,
+        swa_window: u32,
+        is_swa: bool,
+        scale: f32,
+        use_split_kv: bool,
+        n_splits: u32,
+    ) !void {
+        var pq = q.ptr;
+        var pkc: ?*anyopaque = @ptrFromInt(@intFromPtr(k_cache.ptr.?) + slot_byte_off);
+        var pvc: ?*anyopaque = @ptrFromInt(@intFromPtr(v_cache.ptr.?) + slot_byte_off);
+        var po = out.ptr;
+        var ppos = pos_buf.ptr;
+        var pnh = n_heads;
+        var pnkv = n_kv;
+        var phd = head_dim;
+        var pmc = slot_max_pos;
+        var pwin = swa_window;
+        var psw: u32 = @intFromBool(is_swa);
+        var psc = scale;
+
+        if (use_split_kv and ntok == 1) {
+            const n_slots = @as(usize, n_splits) * @as(usize, n_heads);
+            const po_bytes = n_slots * @as(usize, head_dim) * 4;
+            const ml_off = std.mem.alignForward(usize, po_bytes, 64);
+            std.debug.assert(self.attn_split_buf.size >= ml_off + n_slots * 2 * 4);
+            var p_part_o = self.attn_split_buf.ptr;
+            var p_part_ml: ?*anyopaque = @ptrFromInt(@intFromPtr(self.attn_split_buf.ptr.?) + ml_off);
+            var pns = n_splits;
+            var pnt: u32 = 1;
+            {
+                var split_k = self.kernels.attn_split_q8_pos;
+                var gx: u32 = n_heads;
+                if (n_kv > 0 and n_heads % n_kv == 0 and (n_heads / n_kv) >= 2 and head_dim <= 256) {
+                    split_k = self.kernels.attn_split_q8_g2_d256_pos;
+                    gx = n_kv * (((n_heads / n_kv) + 1) / 2);
+                }
+                var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&p_part_o), @ptrCast(&p_part_ml), @ptrCast(&ppos), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&pwin), @ptrCast(&psw), @ptrCast(&pns), @ptrCast(&psc) };
+                if (self.api.moduleLaunchKernel(split_k, gx, 1, n_splits, 32, 4, 1, 0, self.stream, &params, null) != 0)
+                    return error.HipLaunchFailed;
+            }
+            {
+                var params = [_]?*anyopaque{ @ptrCast(&p_part_o), @ptrCast(&p_part_ml), @ptrCast(&po), @ptrCast(&pnh), @ptrCast(&phd), @ptrCast(&pnt), @ptrCast(&pns) };
+                if (self.api.moduleLaunchKernel(self.kernels.attn_split_join, n_heads, 1, 1, 256, 1, 1, 0, self.stream, &params, null) != 0)
+                    return error.HipLaunchFailed;
+            }
+            return;
+        }
+        var params = [_]?*anyopaque{ @ptrCast(&pq), @ptrCast(&pkc), @ptrCast(&pvc), @ptrCast(&po), @ptrCast(&ppos), @ptrCast(&pnh), @ptrCast(&pnkv), @ptrCast(&phd), @ptrCast(&pmc), @ptrCast(&pwin), @ptrCast(&psw), @ptrCast(&psc) };
+        if (self.api.moduleLaunchKernel(self.kernels.attn_causal_q8_pos, n_heads, ntok, 1, 32, 4, 1, 0, self.stream, &params, null) != 0)
             return error.HipLaunchFailed;
     }
 
     inline fn useMmq128(typ: GgmlType, rows: u32, cols: u32, ntok: u32) bool {
-        return ntok >= 64 and rows >= 2048 and cols % 64 == 0 and (typ == .q4_k or typ == .q6_k or typ == .q8_0 or typ == .q4_0);
+        return ntok >= 64 and rows >= 2048 and cols % 64 == 0 and (typ == .q4_k or typ == .q8_0 or typ == .q4_0);
     }
 
     fn pickDp4aKernel(self: *const Device, typ: GgmlType, rows: u32, cols: u32, ntok: u32) ?hipFunction_t {

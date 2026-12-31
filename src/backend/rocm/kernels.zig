@@ -12,6 +12,7 @@ extern fn @"llvm.amdgcn.fdot2"(a: @Vector(2, f16), b: @Vector(2, f16), c: f32, c
 extern fn @"llvm.amdgcn.perm"(hi: u32, lo: u32, sel: u32) u32;
 extern fn @"llvm.amdgcn.update.dpp.i32"(old: i32, src: i32, dpp_ctrl: i32, row_mask: i32, bank_mask: i32, bound_ctrl: bool) i32;
 extern fn @"llvm.amdgcn.readlane"(src: i32, lane: i32) i32;
+extern fn @"llvm.amdgcn.ds.bpermute"(addr: i32, src: i32) i32;
 extern fn @"llvm.amdgcn.s.barrier"() void;
 
 const Q8_1_Block = extern struct {
@@ -2886,6 +2887,852 @@ pub export fn mmq128_q4_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.g
 pub export fn mmq128_q6_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q6_k, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
 pub export fn mmq128_q8_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q8_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
 pub export fn mmq128_q4_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void { mmq128Impl(.q4_0, w, qx, out, rows, cols, ntok, out_stride, accumulate, scale); }
+
+// ---------------------------------------------------------------------------
+// Wave 3 (#7): Two-stage 2-bit coarse-to-fine GPU LM-head pruning
+
+const CoarseBuildKind = enum { q6_k, q4_k, q8_0 };
+
+inline fn dequantElem32(comptime kind: CoarseBuildKind, w_row: [*]addrspace(.global) const u8, b: u32, e: u32) f32 {
+    switch (kind) {
+        .q8_0 => {
+            const blk = w_row + @as(usize, b) * 34;
+            const d = f16ToF32(loadU16A2(blk, 0));
+            return d * @as(f32, @floatFromInt(@as(i8, @bitCast(blk[2 + e]))));
+        },
+        .q4_k => {
+            const super = b >> 3;
+            const sb = b & 7;
+            const chunk = sb >> 1;
+            const is_hi = sb & 1;
+            const blk = w_row + @as(usize, super) * 144;
+            const dm = loadU32A4(blk, 0);
+            const d = f16ToF32(@truncate(dm));
+            const dmin = f16ToF32(@truncate(dm >> 16));
+            const sm = scaleMinK4PairA2(blk + 4, chunk);
+            const sc: u32 = if (is_hi == 0) sm.sc0 else sm.sc1;
+            const mn: u32 = if (is_hi == 0) sm.mn0 else sm.mn1;
+            const byte = blk[16 + @as(usize, chunk) * 32 + e];
+            const q4: u32 = if (is_hi == 0) (byte & 0x0F) else (byte >> 4);
+            return (d * @as(f32, @floatFromInt(sc))) * @as(f32, @floatFromInt(q4)) - dmin * @as(f32, @floatFromInt(mn));
+        },
+        .q6_k => {
+            const super = b >> 3;
+            const sb = b & 7;
+            const half = sb >> 2;
+            const m = sb & 3;
+            const blk = w_row + @as(usize, super) * 210;
+            const d = f16ToF32(loadU16A2(blk, 208));
+            const sc_off = 192 + @as(usize, half) * 8 + @as(usize, m) * 2 + (e >> 4);
+            const sc: i8 = @bitCast(blk[sc_off]);
+            const ql_off = @as(usize, half) * 64 + (if (m == 1 or m == 3) @as(usize, 32) else 0) + e;
+            const qh_off = 128 + @as(usize, half) * 32 + e;
+            const nib: u32 = if (m < 2) (blk[ql_off] & 0x0F) else (blk[ql_off] >> 4);
+            const hb: u32 = ((blk[qh_off] >> @as(u3, @intCast(m * 2))) & 3) << 4;
+            const q6: i32 = @as(i32, @intCast(nib | hb)) - 32;
+            return d * @as(f32, @floatFromInt(sc)) * @as(f32, @floatFromInt(q6));
+        },
+    }
+}
+
+inline fn buildCoarse2BitImpl(
+    comptime kind: CoarseBuildKind,
+    w_bytes: [*]addrspace(.global) const u8,
+    out_codes: [*]addrspace(.global) u32,
+    out_scales: [*]addrspace(.global) f32,
+    rows: u32,
+    cols: u32,
+) void {
+    const lane: u32 = @intCast(@workItemId(0));
+    const r: u32 = @intCast(@workGroupId(0) * 8 + @workItemId(1));
+    if (r >= rows) return;
+    const nb = cols / 32;
+    const row_bytes: usize = switch (kind) {
+        .q8_0 => @as(usize, nb) * 34,
+        .q4_k => @as(usize, cols / 256) * 144,
+        .q6_k => @as(usize, cols / 256) * 210,
+    };
+    const w_row = w_bytes + @as(usize, r) * row_bytes;
+    const c_row = out_codes + @as(usize, r) * @as(usize, nb) * 2;
+
+    var ss: f32 = 0.0;
+    var b: u32 = lane;
+    while (b < nb) : (b += 32) {
+        var e: u32 = 0;
+        while (e < 32) : (e += 1) {
+            const w = dequantElem32(kind, w_row, b, e);
+            ss += w * w;
+        }
+    }
+    const tot_ss = waveReduceSum32(ss);
+    const thresh: f32 = 0.9816 * @sqrt(tot_ss / @as(f32, @floatFromInt(cols)));
+
+    var wc: f32 = 0.0;
+    var cc: f32 = 0.0;
+    b = lane;
+    while (b < nb) : (b += 32) {
+        inline for (0..2) |h| {
+            var q_word: u32 = 0;
+            inline for (0..4) |k| {
+                inline for (0..4) |j| {
+                    const e: u32 = @intCast(h * 16 + k * 4 + j);
+                    const w = dequantElem32(kind, w_row, b, e);
+                    const u: u32 = if (w < -thresh) 0 else if (w < 0.0) 1 else if (w < thresh) 2 else 3;
+                    const c: f32 = @floatFromInt(@as(i32, @intCast(u)) * 2 - 3);
+                    wc += c * w;
+                    cc += c * c;
+                    q_word |= u << @as(u5, @intCast(j * 8 + k * 2));
+                }
+            }
+            c_row[@as(usize, b) * 2 + h] = q_word;
+        }
+    }
+    const tot_wc = waveReduceSum32(wc);
+    const tot_cc = waveReduceSum32(cc);
+    if (lane == 0) out_scales[r] = if (tot_cc > 0.0) tot_wc / tot_cc else 0.0;
+}
+
+pub export fn build_coarse_2bit_q6_k(w: [*]addrspace(.global) const u8, out_codes: [*]addrspace(.global) u32, out_scales: [*]addrspace(.global) f32, rows: u32, cols: u32) callconv(.kernel) void {
+    buildCoarse2BitImpl(.q6_k, w, out_codes, out_scales, rows, cols);
+}
+pub export fn build_coarse_2bit_q4_k(w: [*]addrspace(.global) const u8, out_codes: [*]addrspace(.global) u32, out_scales: [*]addrspace(.global) f32, rows: u32, cols: u32) callconv(.kernel) void {
+    buildCoarse2BitImpl(.q4_k, w, out_codes, out_scales, rows, cols);
+}
+pub export fn build_coarse_2bit_q8_0(w: [*]addrspace(.global) const u8, out_codes: [*]addrspace(.global) u32, out_scales: [*]addrspace(.global) f32, rows: u32, cols: u32) callconv(.kernel) void {
+    buildCoarse2BitImpl(.q8_0, w, out_codes, out_scales, rows, cols);
+}
+
+/// 2048 Wave32 waves scan the 2-bit coarse LM head and emit top-2 row indices per wave (4096 cands total).
+/// Zero LDS, zero barriers, zero atomics. Grid: `(256, 1, 1)`, Block: `(32, 8, 1)`.
+pub export fn lm_head_coarse_top2(
+    coarse_codes: [*]addrspace(.global) const u32,
+    coarse_scales: [*]addrspace(.global) const f32,
+    qx: [*]addrspace(.global) const Q8_1_Block,
+    out_cands: [*]addrspace(.global) u32,
+    rows: u32,
+    cols: u32,
+) callconv(.kernel) void {
+    const lane: u32 = @intCast(@workItemId(0));
+    const wy: u32 = @intCast(@workItemId(1));
+    const wg: u32 = @intCast(@workGroupId(0));
+    const wid: u32 = wg * 8 + wy;
+    const nb = cols / 32;
+
+    var acc_s: f32 = 0.0;
+    var bs: u32 = lane;
+    while (bs < nb) : (bs += 32) acc_s += qx[bs].s;
+    const sum_s = waveReduceSum32(acc_s);
+
+    var best0_v: f32 = -3.402823466e+38;
+    var best0_r: u32 = 0;
+    var best1_v: f32 = -3.402823466e+38;
+    var best1_r: u32 = 0;
+
+    var r: u32 = wid;
+    while (r < rows) : (r += 2048) {
+        const c_row = coarse_codes + @as(usize, r) * @as(usize, nb) * 2;
+        var acc_d: f32 = 0.0;
+        var b: u32 = lane;
+        while (b < nb) : (b += 32) {
+            const w0 = c_row[@as(usize, b) * 2];
+            const w1 = c_row[@as(usize, b) * 2 + 1];
+            const xb = &qx[b];
+            var isum: i32 = 0;
+            inline for (0..4) |k| {
+                isum = sdot4((w0 >> @as(u5, @intCast(2 * k))) & 0x03030303, xb.q[k], isum);
+                isum = sdot4((w1 >> @as(u5, @intCast(2 * k))) & 0x03030303, xb.q[4 + k], isum);
+            }
+            acc_d += xb.d * @as(f32, @floatFromInt(isum));
+        }
+        const score = coarse_scales[r] * (2.0 * waveReduceSum32(acc_d) - 3.0 * sum_s);
+        if (score > best0_v) {
+            best1_v = best0_v;
+            best1_r = best0_r;
+            best0_v = score;
+            best0_r = r;
+        } else if (score > best1_v) {
+            best1_v = score;
+            best1_r = r;
+        }
+    }
+    if (lane == 0) {
+        out_cands[@as(usize, wid) * 2] = best0_r;
+        out_cands[@as(usize, wid) * 2 + 1] = best1_r;
+    }
+}
+
+inline fn softcapScalar(v: f32, cap: f32) f32 {
+    if (cap <= 0.0) return v;
+    const z = v / cap;
+    const t: f32 = if (z >= 10.0) 1.0 else if (z <= -10.0) -1.0 else blk: {
+        const e = @exp(-2.0 * @abs(z));
+        const mag = (1.0 - e) / (1.0 + e);
+        break :blk if (z < 0.0) -mag else mag;
+    };
+    return cap * t;
+}
+
+inline fn lmHeadFineCandsImpl(
+    comptime kind: CoarseBuildKind,
+    w_bytes: [*]addrspace(.global) const u8,
+    qx: [*]addrspace(.global) const Q8_1_Block,
+    cands: [*]addrspace(.global) const u32,
+    out_vals: [*]addrspace(.global) f32,
+    out_logits: [*]addrspace(.global) f32,
+    n_cands: u32,
+    cols: u32,
+    softcap: f32,
+    scatter_logits: u32,
+) void {
+    const lane: u32 = @intCast(@workItemId(0));
+    const ci: u32 = @intCast(@workGroupId(0) * 8 + @workItemId(1));
+    if (ci >= n_cands) return;
+    const r = cands[ci];
+    const nb_q8 = cols / 32;
+    const nb_k = cols / 256;
+    const row_bytes: usize = switch (kind) {
+        .q8_0 => @as(usize, nb_q8) * 34,
+        .q4_k => @as(usize, nb_k) * 144,
+        .q6_k => @as(usize, nb_k) * 210,
+    };
+    const w_row = w_bytes + @as(usize, r) * row_bytes;
+    var acc: f32 = 0.0;
+
+    switch (kind) {
+        .q6_k => {
+            const total_c = nb_k * 32;
+            var c_i: u32 = lane;
+            while (c_i < total_c) : (c_i += 32) {
+                const g = c_i >> 1;
+                const sub8: usize = @as(usize, c_i & 1) * 8;
+                const b = g / 16;
+                const g_in = g % 16;
+                const half = g_in / 8;
+                const m = (g_in % 8) / 2;
+                const off16: usize = @as(usize, g_in & 1) * 16;
+                const blk = w_row + @as(usize, b) * 210;
+                const d = f16ToF32(loadU16A2(blk, 208));
+                const sc_pair = loadU16A2(blk, 192 + @as(usize, g_in & ~@as(u32, 1)));
+                const sc_b: u8 = @truncate(if ((g_in & 1) != 0) (sc_pair >> 8) else sc_pair);
+                const ds = d * @as(f32, @floatFromInt(@as(i8, @bitCast(sc_b))));
+                const ql = blk + @as(usize, half) * 64 + (if (m == 1 or m == 3) @as(usize, 32) else 0) + off16 + sub8;
+                const qh = blk + 128 + @as(usize, half) * 32 + off16 + sub8;
+                const msh: u5 = @intCast(m * 2);
+                const k0: usize = @as(usize, g_in & 1) * 4 + @as(usize, c_i & 1) * 2;
+                const xb = &qx[@as(usize, b) * 8 + @as(usize, half) * 4 + m];
+                var isum: i32 = 0;
+                inline for (0..2) |k| {
+                    const wl = loadU32A2(ql, k * 4);
+                    const nib = if (m < 2) (wl & 0x0F0F0F0F) else ((wl >> 4) & 0x0F0F0F0F);
+                    const hb = ((loadU32A2(qh, k * 4) >> msh) & 0x03030303) << 4;
+                    isum = sdot4(sub32Bytes(nib | hb), xb.q[k0 + k], isum);
+                }
+                acc += (ds * xb.d) * @as(f32, @floatFromInt(isum));
+            }
+        },
+        .q4_k => {
+            const total_q = nb_k * 16;
+            var qi: u32 = lane;
+            while (qi < total_q) : (qi += 32) {
+                const b = qi >> 4;
+                const chq = qi & 15;
+                const chunk = chq >> 2;
+                const qpart = chq & 3;
+                const k0: usize = @as(usize, qpart) * 2;
+                const blk = w_row + @as(usize, b) * 144;
+                const dm = loadU32A4(blk, 0);
+                const d = f16ToF32(@truncate(dm));
+                const dmin = if (qpart == 0) f16ToF32(@truncate(dm >> 16)) else 0.0;
+                const sm = scaleMinK4PairA2(blk + 4, chunk);
+                const wv = loadU32x2A4(blk + 16 + @as(usize, chunk) * 32 + k0 * 4, 0);
+                const sb_base = @as(usize, b) * 8 + @as(usize, chunk) * 2;
+                const xb0 = &qx[sb_base];
+                const xb1 = &qx[sb_base + 1];
+                const is0 = sdot4(wv[1] & 0x0F0F0F0F, xb0.q[k0 + 1], sdot4(wv[0] & 0x0F0F0F0F, xb0.q[k0], 0));
+                const is1 = sdot4((wv[1] >> 4) & 0x0F0F0F0F, xb1.q[k0 + 1], sdot4((wv[0] >> 4) & 0x0F0F0F0F, xb1.q[k0], 0));
+                acc += (d * @as(f32, @floatFromInt(sm.sc0)) * xb0.d) * @as(f32, @floatFromInt(is0)) +
+                    (d * @as(f32, @floatFromInt(sm.sc1)) * xb1.d) * @as(f32, @floatFromInt(is1)) -
+                    dmin * @as(f32, @floatFromInt(sm.mn0)) * xb0.s -
+                    dmin * @as(f32, @floatFromInt(sm.mn1)) * xb1.s;
+            }
+        },
+        .q8_0 => {
+            const total_h = nb_q8 * 2;
+            var hi: u32 = lane;
+            while (hi < total_h) : (hi += 32) {
+                const b = hi >> 1;
+                const k0: usize = @as(usize, hi & 1) * 4;
+                const blk = w_row + @as(usize, b) * 34;
+                const dw = f16ToF32(loadU16A2(blk, 0));
+                const xb = &qx[b];
+                var isum: i32 = 0;
+                inline for (0..4) |k| isum = sdot4(loadU32A2(blk, 2 + (k0 + k) * 4), xb.q[k0 + k], isum);
+                acc += (dw * xb.d) * @as(f32, @floatFromInt(isum));
+            }
+        },
+    }
+
+    const val = softcapScalar(waveReduceSum32(acc), softcap);
+    if (lane == 0) {
+        out_vals[ci] = val;
+        if (scatter_logits != 0) out_logits[r] = val;
+    }
+}
+
+pub export fn lm_head_fine_cands_q6_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, cands: [*]addrspace(.global) const u32, out_vals: [*]addrspace(.global) f32, out_logits: [*]addrspace(.global) f32, n_cands: u32, cols: u32, softcap: f32, scatter_logits: u32) callconv(.kernel) void {
+    lmHeadFineCandsImpl(.q6_k, w, qx, cands, out_vals, out_logits, n_cands, cols, softcap, scatter_logits);
+}
+pub export fn lm_head_fine_cands_q4_k(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, cands: [*]addrspace(.global) const u32, out_vals: [*]addrspace(.global) f32, out_logits: [*]addrspace(.global) f32, n_cands: u32, cols: u32, softcap: f32, scatter_logits: u32) callconv(.kernel) void {
+    lmHeadFineCandsImpl(.q4_k, w, qx, cands, out_vals, out_logits, n_cands, cols, softcap, scatter_logits);
+}
+pub export fn lm_head_fine_cands_q8_0(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.global) const Q8_1_Block, cands: [*]addrspace(.global) const u32, out_vals: [*]addrspace(.global) f32, out_logits: [*]addrspace(.global) f32, n_cands: u32, cols: u32, softcap: f32, scatter_logits: u32) callconv(.kernel) void {
+    lmHeadFineCandsImpl(.q8_0, w, qx, cands, out_vals, out_logits, n_cands, cols, softcap, scatter_logits);
+}
+
+pub export fn fill_neg_inf(dst: [*]addrspace(.global) f32, n: u32) callconv(.kernel) void {
+    const i: u32 = @intCast(@workGroupId(0) * @workGroupSize(0) + @workItemId(0));
+    if (i < n) dst[i] = @bitCast(@as(u32, 0xFF800000));
+}
+
+pub export fn argmax_stage2_indirect(
+    in_vals: [*]addrspace(.global) const f32,
+    in_idxs: [*]addrspace(.global) const u32,
+    map_cands: [*]addrspace(.global) const u32,
+    out_tok: [*]addrspace(.global) u32,
+    n_blocks: u32,
+) callconv(.kernel) void {
+    const lane: u32 = @intCast(@workItemId(0));
+    const wy: u32 = @intCast(@workItemId(1));
+    const tid: u32 = wy * 32 + lane;
+
+    const sv: f32 = if (tid < n_blocks) in_vals[tid] else -3.402823466e+38;
+    const si: u32 = if (tid < n_blocks) in_idxs[tid] else 0xFFFFFFFF;
+    const wr = waveReduceArgmax32(sv, si);
+    if (lane == 0) {
+        lds_am_v[wy] = wr.v;
+        lds_am_i[wy] = wr.i;
+    }
+    barrier();
+
+    if (wy == 0) {
+        const lv: f32 = if (lane < 8) lds_am_v[lane] else -3.402823466e+38;
+        const li: u32 = if (lane < 8) lds_am_i[lane] else 0xFFFFFFFF;
+        const br = waveReduceArgmax32(lv, li);
+        if (lane == 0) out_tok[0] = map_cands[br.i];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 (#8): Quantized Q8_0 GPU KV Cache (36B/32 elems, pure sdot4 + ds_bpermute)
+
+const Q8_KV_Block = extern struct {
+    d: f32,
+    q: [8]u32,
+};
+
+/// Max reduction strictly inside each 8-lane sub-group using hardware `ds_bpermute_b32` (0 LDS).
+inline fn subGroup8ReduceMax(val: f32, lane: u32) f32 {
+    var v = val;
+    inline for (.{ 1, 2, 4 }) |mask| {
+        const addr: i32 = @intCast((lane ^ mask) * 4);
+        const other: f32 = @bitCast(@"llvm.amdgcn.ds.bpermute"(addr, @bitCast(v)));
+        if (other > v) v = other;
+    }
+    return v;
+}
+
+inline fn quant32ToQ8Kv(val: f32, lane: u32, dst: *addrspace(.global) Q8_KV_Block) void {
+    const amax = waveReduceMax32(@abs(val));
+    const d = amax / 127.0;
+    const id = if (amax > 0.0) 127.0 / amax else 0.0;
+    var qi: i32 = @intFromFloat(@round(val * id));
+    if (qi > 127) qi = 127;
+    if (qi < -127) qi = -127;
+    const db: [*]addrspace(.global) u8 = @ptrCast(&dst.q);
+    db[lane] = @bitCast(@as(i8, @intCast(qi)));
+    if (lane == 0) dst.d = d;
+}
+
+inline fn qkvNormRopeKvQ8Impl(
+    q: [*]addrspace(.global) f32,
+    k_in: [*]addrspace(.global) const f32,
+    v_in: [*]addrspace(.global) const f32,
+    q_norm: [*]addrspace(.global) const f32,
+    k_norm: [*]addrspace(.global) const f32,
+    inv_freq: [*]addrspace(.global) const f32,
+    k_cache: [*]addrspace(.global) Q8_KV_Block,
+    v_cache: [*]addrspace(.global) Q8_KV_Block,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    slot_max_pos: u32,
+    pos0: u32,
+    eps: f32,
+    neox: u32,
+    is_swa: u32,
+    has_kv: u32,
+    has_q_norm: u32,
+    has_k_norm: u32,
+    has_v_norm: u32,
+) void {
+    const wg0: u32 = @intCast(@workGroupId(0));
+    const t: usize = @workGroupId(1);
+    const lane: u32 = @intCast(@workItemId(0));
+    const half: u32 = head_dim / 2;
+    const n_iter: u32 = half / 32;
+    const p_abs: u32 = pos0 + @as(u32, @intCast(t));
+    const pos_f: f32 = @floatFromInt(p_abs);
+
+    if (wg0 < n_heads) {
+        const base = (t * @as(usize, n_heads) + @as(usize, wg0)) * @as(usize, head_dim);
+        var va: [4]f32 = undefined;
+        var vb: [4]f32 = undefined;
+        var ss: f32 = 0.0;
+        inline for (0..4) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_iter) {
+                const i = lane + k * 32;
+                const ia: usize = if (neox != 0) i else 2 * i;
+                const ib: usize = if (neox != 0) i + half else 2 * i + 1;
+                const a = q[base + ia];
+                const b = q[base + ib];
+                va[ku] = a;
+                vb[ku] = b;
+                ss += a * a + b * b;
+            }
+        }
+        var inv: f32 = 1.0;
+        if (has_q_norm != 0) inv = 1.0 / @sqrt(waveReduceSum32(ss) / @as(f32, @floatFromInt(head_dim)) + eps);
+        inline for (0..4) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_iter) {
+                const i = lane + k * 32;
+                const ia: usize = if (neox != 0) i else 2 * i;
+                const ib: usize = if (neox != 0) i + half else 2 * i + 1;
+                const a = if (has_q_norm != 0) va[ku] * inv * q_norm[ia] else va[ku];
+                const b = if (has_q_norm != 0) vb[ku] * inv * q_norm[ib] else vb[ku];
+                const angle = pos_f * inv_freq[i];
+                const c = @cos(angle);
+                const s = @sin(angle);
+                q[base + ia] = a * c - b * s;
+                q[base + ib] = a * s + b * c;
+            }
+        }
+    } else if (has_kv != 0) {
+        const kh: u32 = wg0 - n_heads;
+        if (kh >= n_kv) return;
+        const n_sub: u32 = head_dim / 32;
+        const src_base = (t * @as(usize, n_kv) + @as(usize, kh)) * @as(usize, head_dim);
+        const p_ring: u32 = if (is_swa != 0) (p_abs % slot_max_pos) else p_abs;
+        const dst_blk_base = (@as(usize, kh) * @as(usize, slot_max_pos) + @as(usize, p_ring)) * @as(usize, n_sub);
+
+        // K: norm + RoPE in registers, write to per-32 Q8_KV_Block via sub-group shuffle
+        var ka: [4]f32 = undefined;
+        var kb: [4]f32 = undefined;
+        var ssk: f32 = 0.0;
+        inline for (0..4) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_iter) {
+                const i = lane + k * 32;
+                const ia: usize = if (neox != 0) i else 2 * i;
+                const ib: usize = if (neox != 0) i + half else 2 * i + 1;
+                const a = k_in[src_base + ia];
+                const b = k_in[src_base + ib];
+                ka[ku] = a;
+                kb[ku] = b;
+                ssk += a * a + b * b;
+            }
+        }
+        var inv_k: f32 = 1.0;
+        if (has_k_norm != 0) inv_k = 1.0 / @sqrt(waveReduceSum32(ssk) / @as(f32, @floatFromInt(head_dim)) + eps);
+        // Quantize K directly per 32-elem sub-block by rotating/writing via 32-elem scratch? Even cleaner: write via `lds`? NO — `neox` maps `(ia, ib)` across different 32-elem blocks, so use per-wave 256-float LDS! (1 KB/wave, zero bank conflicts, 0 barriers!)
+        // Wait: even simpler! Only 1 wave per WG (`Block=(32,1,1)`), so a single `lds_kv_tmp: [256]f32` needs ZERO barriers!
+        inline for (0..4) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_iter) {
+                const i = lane + k * 32;
+                const ia: usize = if (neox != 0) i else 2 * i;
+                const ib: usize = if (neox != 0) i + half else 2 * i + 1;
+                const a = if (has_k_norm != 0) ka[ku] * inv_k * k_norm[ia] else ka[ku];
+                const b = if (has_k_norm != 0) kb[ku] * inv_k * k_norm[ib] else kb[ku];
+                const angle = pos_f * inv_freq[i];
+                const c = @cos(angle);
+                const s = @sin(angle);
+                lds_q8kv_tmp[ia] = a * c - b * s;
+                lds_q8kv_tmp[ib] = a * s + b * c;
+            }
+        }
+        asm volatile ("s_waitcnt lgkmcnt(0)" ::: .{ .memory = true });
+        inline for (0..8) |su| {
+            const sb: u32 = @intCast(su);
+            if (sb < n_sub) quant32ToQ8Kv(lds_q8kv_tmp[su * 32 + lane], lane, &k_cache[dst_blk_base + su]);
+        }
+
+        // V: optional weightless RMSNorm + Q8_0 store per 32-elem sub-block (contiguous!)
+        var vv: [8]f32 = undefined;
+        var ssv: f32 = 0.0;
+        inline for (0..8) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_sub) {
+                const val = v_in[src_base + k * 32 + lane];
+                vv[ku] = val;
+                ssv += val * val;
+            }
+        }
+        var inv_v: f32 = 1.0;
+        if (has_v_norm != 0) inv_v = 1.0 / @sqrt(waveReduceSum32(ssv) / @as(f32, @floatFromInt(head_dim)) + eps);
+        inline for (0..8) |ku| {
+            const k: u32 = @intCast(ku);
+            if (k < n_sub) {
+                const val = if (has_v_norm != 0) vv[ku] * inv_v else vv[ku];
+                quant32ToQ8Kv(val, lane, &v_cache[dst_blk_base + ku]);
+            }
+        }
+    }
+}
+
+var lds_q8kv_tmp: [256]f32 addrspace(.shared) = undefined;
+
+pub export fn qkv_norm_rope_kv_store_q8(q: [*]addrspace(.global) f32, k_in: [*]addrspace(.global) const f32, v_in: [*]addrspace(.global) const f32, q_norm: [*]addrspace(.global) const f32, k_norm: [*]addrspace(.global) const f32, inv_freq: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) Q8_KV_Block, v_cache: [*]addrspace(.global) Q8_KV_Block, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, pos0: u32, eps: f32, neox: u32, is_swa: u32, has_kv: u32, has_q_norm: u32, has_k_norm: u32, has_v_norm: u32) callconv(.kernel) void {
+    qkvNormRopeKvQ8Impl(q, k_in, v_in, q_norm, k_norm, inv_freq, k_cache, v_cache, n_heads, n_kv, head_dim, slot_max_pos, pos0, eps, neox, is_swa, has_kv, has_q_norm, has_k_norm, has_v_norm);
+}
+pub export fn qkv_norm_rope_kv_store_q8_pos(q: [*]addrspace(.global) f32, k_in: [*]addrspace(.global) const f32, v_in: [*]addrspace(.global) const f32, q_norm: [*]addrspace(.global) const f32, k_norm: [*]addrspace(.global) const f32, inv_freq: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) Q8_KV_Block, v_cache: [*]addrspace(.global) Q8_KV_Block, pos_ptr: [*]addrspace(.global) const u32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, eps: f32, neox: u32, is_swa: u32, has_kv: u32, has_q_norm: u32, has_k_norm: u32, has_v_norm: u32) callconv(.kernel) void {
+    qkvNormRopeKvQ8Impl(q, k_in, v_in, q_norm, k_norm, inv_freq, k_cache, v_cache, n_heads, n_kv, head_dim, slot_max_pos, pos_ptr[0], eps, neox, is_swa, has_kv, has_q_norm, has_k_norm, has_v_norm);
+}
+
+inline fn pack4i8(v0: f32, v1: f32, v2: f32, v3: f32, id: f32) u32 {
+    var out: u32 = 0;
+    inline for (.{ v0, v1, v2, v3 }, 0..) |v, j| {
+        var qi: i32 = @intFromFloat(@round(v * id));
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        const b: u32 = @as(u8, @bitCast(@as(i8, @intCast(qi))));
+        out |= b << @as(u5, @intCast(j * 8));
+    }
+    return out;
+}
+
+inline fn quantizeQSub8(q: [*]addrspace(.global) const f32, q_base: usize, b: u32, w: u32, lane: u32, n_sub: u32) struct { d: f32, qw: u32 } {
+    if (b >= n_sub) return .{ .d = 0.0, .qw = 0 };
+    const off = q_base + @as(usize, b) * 32 + @as(usize, w) * 4;
+    const f0 = q[off];
+    const f1 = q[off + 1];
+    const f2 = q[off + 2];
+    const f3 = q[off + 3];
+    const lm = @max(@max(@abs(f0), @abs(f1)), @max(@abs(f2), @abs(f3)));
+    const amax = subGroup8ReduceMax(lm, lane);
+    const d = amax / 127.0;
+    const id = if (amax > 0.0) 127.0 / amax else 0.0;
+    return .{ .d = d, .qw = pack4i8(f0, f1, f2, f3, id) };
+}
+
+inline fn attnCausalQ8Impl(
+    q: [*]addrspace(.global) const f32,
+    k_cache: [*]addrspace(.global) const Q8_KV_Block,
+    v_cache: [*]addrspace(.global) const Q8_KV_Block,
+    out: [*]addrspace(.global) f32,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    slot_max_pos: u32,
+    pos0: u32,
+    swa_window: u32,
+    is_swa: u32,
+    scale: f32,
+) void {
+    const h: u32 = @intCast(@workGroupId(0));
+    const t: u32 = @intCast(@workGroupId(1));
+    const lane: u32 = @intCast(@workItemId(0));
+    const wy: u32 = @intCast(@workItemId(1));
+    const g = n_heads / n_kv;
+    const kh = h / g;
+    const n_sub: u32 = head_dim / 32;
+    const q_base = (@as(usize, t) * @as(usize, n_heads) + @as(usize, h)) * @as(usize, head_dim);
+    const kv_base = @as(usize, kh) * @as(usize, slot_max_pos) * @as(usize, n_sub);
+    const np: u32 = pos0 + t + 1;
+    const lo: u32 = if (swa_window > 0 and np > swa_window) np - swa_window else 0;
+
+    const b_base: u32 = lane >> 3; // 0..3
+    const w: u32 = lane & 7; // 0..7
+    var qd: [2]f32 = .{ 0.0, 0.0 };
+    var qw: [2]u32 = .{ 0, 0 };
+    inline for (0..2) |ps| {
+        const qq = quantizeQSub8(q, q_base, b_base + @as(u32, ps) * 4, w, lane, n_sub);
+        qd[ps] = qq.d;
+        qw[ps] = qq.qw;
+    }
+
+    var o_reg: [2][4]f32 = @splat(@splat(0.0));
+    var m_val: f32 = -3.402823466e+38;
+    var l_val: f32 = 0.0;
+
+    var p: u32 = lo + wy;
+    while (p < np) : (p += 4) {
+        const pr: u32 = if (is_swa != 0) (p % slot_max_pos) else p;
+        const row_blk = kv_base + @as(usize, pr) * @as(usize, n_sub);
+        var dot_part: f32 = 0.0;
+        inline for (0..2) |ps| {
+            const b = b_base + @as(u32, ps) * 4;
+            if (b < n_sub) {
+                const kb = &k_cache[row_blk + b];
+                dot_part += (qd[ps] * kb.d) * @as(f32, @floatFromInt(sdot4(qw[ps], kb.q[w], 0)));
+            }
+        }
+        const score = waveReduceSum32(dot_part) * scale;
+        const m_new = if (score > m_val) score else m_val;
+        const corr = @exp(m_val - m_new);
+        const w_p = @exp(score - m_new);
+        l_val = l_val * corr + w_p;
+        m_val = m_new;
+        inline for (0..2) |ps| {
+            const b = b_base + @as(u32, ps) * 4;
+            if (b < n_sub) {
+                const vb = &v_cache[row_blk + b];
+                const vw = vb.q[w];
+                const wd = w_p * vb.d;
+                inline for (0..4) |j| {
+                    const qi: i8 = @bitCast(@as(u8, @truncate(vw >> @as(u5, @intCast(j * 8)))));
+                    o_reg[ps][j] = o_reg[ps][j] * corr + wd * @as(f32, @floatFromInt(qi));
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        lds_attn_m[wy] = m_val;
+        lds_attn_l[wy] = l_val;
+    }
+    inline for (0..2) |ps| {
+        const b = b_base + @as(u32, ps) * 4;
+        if (b < n_sub) {
+            const d0 = @as(usize, b) * 32 + @as(usize, w) * 4;
+            inline for (0..4) |j| lds_attn_o_w[@as(usize, wy) * 256 + d0 + j] = o_reg[ps][j];
+        }
+    }
+    barrier();
+
+    if (wy == 0) {
+        var m_all: f32 = lds_attn_m[0];
+        if (lds_attn_m[1] > m_all) m_all = lds_attn_m[1];
+        if (lds_attn_m[2] > m_all) m_all = lds_attn_m[2];
+        if (lds_attn_m[3] > m_all) m_all = lds_attn_m[3];
+        var c_w: [4]f32 = undefined;
+        var l_all: f32 = 0.0;
+        inline for (0..4) |wv| {
+            const lw = lds_attn_l[wv];
+            if (lw > 0.0) {
+                c_w[wv] = @exp(lds_attn_m[wv] - m_all);
+                l_all += lw * c_w[wv];
+            } else c_w[wv] = 0.0;
+        }
+        const inv_l: f32 = if (l_all > 0.0) 1.0 / l_all else 0.0;
+        const ob = (@as(usize, t) * @as(usize, n_heads) + @as(usize, h)) * @as(usize, head_dim);
+        inline for (0..2) |ps| {
+            const b = b_base + @as(u32, ps) * 4;
+            if (b < n_sub) {
+                const d0 = @as(usize, b) * 32 + @as(usize, w) * 4;
+                inline for (0..4) |j| {
+                    const dd = d0 + j;
+                    out[ob + dd] = (lds_attn_o_w[0 * 256 + dd] * c_w[0] +
+                        lds_attn_o_w[1 * 256 + dd] * c_w[1] +
+                        lds_attn_o_w[2 * 256 + dd] * c_w[2] +
+                        lds_attn_o_w[3 * 256 + dd] * c_w[3]) * inv_l;
+                }
+            }
+        }
+    }
+}
+
+pub export fn attn_causal_q8(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const Q8_KV_Block, v_cache: [*]addrspace(.global) const Q8_KV_Block, out: [*]addrspace(.global) f32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, pos0: u32, swa_window: u32, is_swa: u32, scale: f32) callconv(.kernel) void {
+    attnCausalQ8Impl(q, k_cache, v_cache, out, n_heads, n_kv, head_dim, slot_max_pos, pos0, swa_window, is_swa, scale);
+}
+pub export fn attn_causal_q8_pos(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const Q8_KV_Block, v_cache: [*]addrspace(.global) const Q8_KV_Block, out: [*]addrspace(.global) f32, pos_ptr: [*]addrspace(.global) const u32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, swa_window: u32, is_swa: u32, scale: f32) callconv(.kernel) void {
+    attnCausalQ8Impl(q, k_cache, v_cache, out, n_heads, n_kv, head_dim, slot_max_pos, pos_ptr[0], swa_window, is_swa, scale);
+}
+
+inline fn attnSplitQ8Impl(
+    comptime G_BLK: u32,
+    q: [*]addrspace(.global) const f32,
+    k_cache: [*]addrspace(.global) const Q8_KV_Block,
+    v_cache: [*]addrspace(.global) const Q8_KV_Block,
+    part_o: [*]addrspace(.global) f32,
+    part_ml: [*]addrspace(.global) f32,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    slot_max_pos: u32,
+    pos0: u32,
+    ntok: u32,
+    swa_window: u32,
+    is_swa: u32,
+    n_splits: u32,
+    scale: f32,
+) void {
+    const wg0: u32 = @intCast(@workGroupId(0));
+    const t: u32 = @intCast(@workGroupId(1));
+    const s: u32 = @intCast(@workGroupId(2));
+    const lane: u32 = @intCast(@workItemId(0));
+    const wy: u32 = @intCast(@workItemId(1));
+    const g: u32 = n_heads / n_kv;
+    const g_tiles: u32 = (g + G_BLK - 1) / G_BLK;
+    const kh: u32 = wg0 / g_tiles;
+    const g_base: u32 = (wg0 % g_tiles) * G_BLK;
+    const n_sub: u32 = head_dim / 32;
+    const kv_base = @as(usize, kh) * @as(usize, slot_max_pos) * @as(usize, n_sub);
+
+    const np: u32 = pos0 + t + 1;
+    const lo: u32 = if (swa_window > 0 and np > swa_window) np - swa_window else 0;
+    const total = np - lo;
+    const chunk = (total + n_splits - 1) / n_splits;
+    const s_lo = lo + s * chunk;
+    const s_hi = if (s_lo + chunk < np) s_lo + chunk else np;
+
+    if (s_lo >= np) {
+        if (wy == 0 and lane == 0) {
+            inline for (0..G_BLK) |gi| {
+                const gl = g_base + @as(u32, gi);
+                if (gl < g) {
+                    const h = kh * g + gl;
+                    const slot_idx = (@as(usize, s) * @as(usize, ntok) + @as(usize, t)) * @as(usize, n_heads) + @as(usize, h);
+                    part_ml[slot_idx * 2] = -3.402823466e+38;
+                    part_ml[slot_idx * 2 + 1] = 0.0;
+                }
+            }
+        }
+        return;
+    }
+
+    const b_base: u32 = lane >> 3;
+    const w: u32 = lane & 7;
+    var qd: [G_BLK][2]f32 = @splat(@splat(0.0));
+    var qw: [G_BLK][2]u32 = @splat(@splat(0));
+    var o_reg: [G_BLK][2][4]f32 = @splat(@splat(@splat(0.0)));
+    var m_val: [G_BLK]f32 = @splat(-3.402823466e+38);
+    var l_val: [G_BLK]f32 = @splat(0.0);
+
+    inline for (0..G_BLK) |gi| {
+        const gl = g_base + @as(u32, gi);
+        if (gl < g) {
+            const h = kh * g + gl;
+            const q_base = (@as(usize, t) * @as(usize, n_heads) + @as(usize, h)) * @as(usize, head_dim);
+            inline for (0..2) |ps| {
+                const qq = quantizeQSub8(q, q_base, b_base + @as(u32, ps) * 4, w, lane, n_sub);
+                qd[gi][ps] = qq.d;
+                qw[gi][ps] = qq.qw;
+            }
+        }
+    }
+
+    var p: u32 = s_lo + wy;
+    while (p < s_hi) : (p += 4) {
+        const pr: u32 = if (is_swa != 0) (p % slot_max_pos) else p;
+        const row_blk = kv_base + @as(usize, pr) * @as(usize, n_sub);
+        var kd: [2]f32 = .{ 0.0, 0.0 };
+        var kw: [2]u32 = .{ 0, 0 };
+        var vd: [2]f32 = .{ 0.0, 0.0 };
+        var vw: [2]u32 = .{ 0, 0 };
+        inline for (0..2) |ps| {
+            const b = b_base + @as(u32, ps) * 4;
+            if (b < n_sub) {
+                const kb = &k_cache[row_blk + b];
+                const vb = &v_cache[row_blk + b];
+                kd[ps] = kb.d;
+                kw[ps] = kb.q[w];
+                vd[ps] = vb.d;
+                vw[ps] = vb.q[w];
+            }
+        }
+        inline for (0..G_BLK) |gi| {
+            if (g_base + @as(u32, gi) < g) {
+                var dot_part: f32 = 0.0;
+                inline for (0..2) |ps| {
+                    dot_part += (qd[gi][ps] * kd[ps]) * @as(f32, @floatFromInt(sdot4(qw[gi][ps], kw[ps], 0)));
+                }
+                const score = waveReduceSum32(dot_part) * scale;
+                const m_new = if (score > m_val[gi]) score else m_val[gi];
+                const corr = @exp(m_val[gi] - m_new);
+                const w_p = @exp(score - m_new);
+                l_val[gi] = l_val[gi] * corr + w_p;
+                m_val[gi] = m_new;
+                inline for (0..2) |ps| {
+                    const wd = w_p * vd[ps];
+                    inline for (0..4) |j| {
+                        const qi: i8 = @bitCast(@as(u8, @truncate(vw[ps] >> @as(u5, @intCast(j * 8)))));
+                        o_reg[gi][ps][j] = o_reg[gi][ps][j] * corr + wd * @as(f32, @floatFromInt(qi));
+                    }
+                }
+            }
+        }
+    }
+
+    inline for (0..G_BLK) |gi| {
+        const gl = g_base + @as(u32, gi);
+        if (gl < g) {
+            if (lane == 0) {
+                lds_attn_m[wy] = m_val[gi];
+                lds_attn_l[wy] = l_val[gi];
+            }
+            inline for (0..2) |ps| {
+                const b = b_base + @as(u32, ps) * 4;
+                if (b < n_sub) {
+                    const d0 = @as(usize, b) * 32 + @as(usize, w) * 4;
+                    inline for (0..4) |j| lds_attn_o_w[@as(usize, wy) * 256 + d0 + j] = o_reg[gi][ps][j];
+                }
+            }
+            barrier();
+
+            if (wy == 0) {
+                const h = kh * g + gl;
+                const slot_idx = (@as(usize, s) * @as(usize, ntok) + @as(usize, t)) * @as(usize, n_heads) + @as(usize, h);
+                var m_all: f32 = lds_attn_m[0];
+                if (lds_attn_m[1] > m_all) m_all = lds_attn_m[1];
+                if (lds_attn_m[2] > m_all) m_all = lds_attn_m[2];
+                if (lds_attn_m[3] > m_all) m_all = lds_attn_m[3];
+                var c_w: [4]f32 = undefined;
+                var l_all: f32 = 0.0;
+                inline for (0..4) |wv| {
+                    const lw = lds_attn_l[wv];
+                    if (lw > 0.0) {
+                        c_w[wv] = @exp(lds_attn_m[wv] - m_all);
+                        l_all += lw * c_w[wv];
+                    } else c_w[wv] = 0.0;
+                }
+                if (lane == 0) {
+                    part_ml[slot_idx * 2] = m_all;
+                    part_ml[slot_idx * 2 + 1] = l_all;
+                }
+                const po_base = slot_idx * @as(usize, head_dim);
+                inline for (0..2) |ps| {
+                    const b = b_base + @as(u32, ps) * 4;
+                    if (b < n_sub) {
+                        const d0 = @as(usize, b) * 32 + @as(usize, w) * 4;
+                        inline for (0..4) |j| {
+                            const dd = d0 + j;
+                            part_o[po_base + dd] = lds_attn_o_w[0 * 256 + dd] * c_w[0] +
+                                lds_attn_o_w[1 * 256 + dd] * c_w[1] +
+                                lds_attn_o_w[2 * 256 + dd] * c_w[2] +
+                                lds_attn_o_w[3 * 256 + dd] * c_w[3];
+                        }
+                    }
+                }
+            }
+            if (gi + 1 < G_BLK) barrier();
+        }
+    }
+}
+
+pub export fn attn_split_q8(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const Q8_KV_Block, v_cache: [*]addrspace(.global) const Q8_KV_Block, part_o: [*]addrspace(.global) f32, part_ml: [*]addrspace(.global) f32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, pos0: u32, ntok: u32, swa_window: u32, is_swa: u32, n_splits: u32, scale: f32) callconv(.kernel) void {
+    attnSplitQ8Impl(1, q, k_cache, v_cache, part_o, part_ml, n_heads, n_kv, head_dim, slot_max_pos, pos0, ntok, swa_window, is_swa, n_splits, scale);
+}
+pub export fn attn_split_q8_pos(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const Q8_KV_Block, v_cache: [*]addrspace(.global) const Q8_KV_Block, part_o: [*]addrspace(.global) f32, part_ml: [*]addrspace(.global) f32, pos_ptr: [*]addrspace(.global) const u32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, swa_window: u32, is_swa: u32, n_splits: u32, scale: f32) callconv(.kernel) void {
+    attnSplitQ8Impl(1, q, k_cache, v_cache, part_o, part_ml, n_heads, n_kv, head_dim, slot_max_pos, pos_ptr[0], 1, swa_window, is_swa, n_splits, scale);
+}
+pub export fn attn_split_q8_g2_d256(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const Q8_KV_Block, v_cache: [*]addrspace(.global) const Q8_KV_Block, part_o: [*]addrspace(.global) f32, part_ml: [*]addrspace(.global) f32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, pos0: u32, ntok: u32, swa_window: u32, is_swa: u32, n_splits: u32, scale: f32) callconv(.kernel) void {
+    attnSplitQ8Impl(2, q, k_cache, v_cache, part_o, part_ml, n_heads, n_kv, head_dim, slot_max_pos, pos0, ntok, swa_window, is_swa, n_splits, scale);
+}
+pub export fn attn_split_q8_g2_d256_pos(q: [*]addrspace(.global) const f32, k_cache: [*]addrspace(.global) const Q8_KV_Block, v_cache: [*]addrspace(.global) const Q8_KV_Block, part_o: [*]addrspace(.global) f32, part_ml: [*]addrspace(.global) f32, pos_ptr: [*]addrspace(.global) const u32, n_heads: u32, n_kv: u32, head_dim: u32, slot_max_pos: u32, swa_window: u32, is_swa: u32, n_splits: u32, scale: f32) callconv(.kernel) void {
+    attnSplitQ8Impl(2, q, k_cache, v_cache, part_o, part_ml, n_heads, n_kv, head_dim, slot_max_pos, pos_ptr[0], 1, swa_window, is_swa, n_splits, scale);
+}
 
 // ---------------------------------------------------------------------------
 // Two-stage GPU argmax (zero-copy greedy decode, tie prefers smaller index)
