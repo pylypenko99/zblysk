@@ -78,9 +78,11 @@ inline fn loadU16A2(p: [*]addrspace(.global) const u8, off: usize) u16 {
 }
 
 inline fn loadU32A2(p: [*]addrspace(.global) const u8, off: usize) u32 {
-    const lo: u32 = loadU16A2(p, off);
-    const hi: u32 = loadU16A2(p, off + 2);
-    return lo | (hi << 16);
+    return @as(*align(2) addrspace(.global) const u32, @ptrCast(@alignCast(p + off))).*;
+}
+
+inline fn loadU32x2A2(p: [*]addrspace(.global) const u8, off: usize) @Vector(2, u32) {
+    return @as(*align(2) addrspace(.global) const @Vector(2, u32), @ptrCast(@alignCast(p + off))).*;
 }
 
 inline fn loadU32A4(p: [*]addrspace(.global) const u8, off: usize) u32 {
@@ -1388,13 +1390,42 @@ pub export fn attn_split_join(
 // ---------------------------------------------------------------------------
 // Wave32 F32 / F16 (fdot2) / BF16 MMVQ + 64x64 Tiled MMQ
 
-var lds_mmq_wq: [16 * 64]u32 addrspace(.shared) = undefined;
-var lds_mmq_wd: [2 * 64]f32 addrspace(.shared) = undefined;
-var lds_mmq_wm: [2 * 64]f32 addrspace(.shared) = undefined;
-var lds_mmq_q2m: [4 * 64]f32 addrspace(.shared) = undefined;
-var lds_mmq_xq: [16 * 64]u32 addrspace(.shared) = undefined;
-var lds_mmq_xd: [2 * 64]f32 addrspace(.shared) = undefined;
-var lds_mmq_xs: [2 * 64]f32 addrspace(.shared) = undefined;
+const MMQ_STRIDE: usize = 68;
+const M128_W_STRIDE: usize = 132;
+
+inline fn loadLdsU32x4(p: [*]addrspace(.shared) const u32, idx: usize) @Vector(4, u32) {
+    return @as(*align(16) addrspace(.shared) const @Vector(4, u32), @ptrCast(@alignCast(p + idx))).*;
+}
+
+inline fn loadLdsF32x4(p: [*]addrspace(.shared) const f32, idx: usize) @Vector(4, f32) {
+    return @as(*align(16) addrspace(.shared) const @Vector(4, f32), @ptrCast(@alignCast(p + idx))).*;
+}
+
+inline fn swizzleTile2D(comptime TILE_M: u32, rows: u32, ntok: u32) struct { r0: u32, t0: u32 } {
+    const wg_x: u32 = @intCast(@workGroupId(0));
+    const wg_y: u32 = @intCast(@workGroupId(1));
+    const grid_m: u32 = (rows + TILE_M - 1) / TILE_M;
+    const grid_n: u32 = (ntok + 63) / 64;
+    const lin: u32 = wg_y * grid_m + wg_x;
+    const grp_m: u32 = 8;
+    const grp_sz: u32 = grp_m * grid_n;
+    const grp_id: u32 = lin / grp_sz;
+    const first_m: u32 = grp_id * grp_m;
+    const rem_m: u32 = grid_m - first_m;
+    const cur_m: u32 = if (rem_m < grp_m) rem_m else grp_m;
+    const in_grp: u32 = lin % grp_sz;
+    const tile_m: u32 = first_m + (in_grp % cur_m);
+    const tile_n: u32 = in_grp / cur_m;
+    return .{ .r0 = tile_m * TILE_M, .t0 = tile_n * 64 };
+}
+
+var lds_mmq_wq: [16 * MMQ_STRIDE]u32 align(16) addrspace(.shared) = undefined;
+var lds_mmq_wd: [2 * 64]f32 align(16) addrspace(.shared) = undefined;
+var lds_mmq_wm: [2 * 64]f32 align(16) addrspace(.shared) = undefined;
+var lds_mmq_q2m: [4 * 64]f32 align(16) addrspace(.shared) = undefined;
+var lds_mmq_xq: [16 * MMQ_STRIDE]u32 align(16) addrspace(.shared) = undefined;
+var lds_mmq_xd: [2 * 64]f32 align(16) addrspace(.shared) = undefined;
+var lds_mmq_xs: [2 * 64]f32 align(16) addrspace(.shared) = undefined;
 
 pub export fn mmvq_f32(w: [*]addrspace(.global) const f32, x: [*]addrspace(.global) const f32, out: [*]addrspace(.global) f32, rows: u32, cols: u32, ntok: u32, out_stride: u32, accumulate: u32, scale: f32) callconv(.kernel) void {
     const lane: u32 = @intCast(@workItemId(0));
@@ -1474,11 +1505,12 @@ pub export fn mmq_f16(w_bytes: [*]addrspace(.global) const u8, x: [*]addrspace(.
     const tx: u32 = @intCast(@workItemId(0));
     const ty: u32 = @intCast(@workItemId(1));
     const tid: u32 = ty * 16 + tx;
-    const r0: u32 = @intCast(@workGroupId(0) * 64);
-    const t0: u32 = @intCast(@workGroupId(1) * 64);
+    const tile = swizzleTile2D(64, rows, ntok);
+    const r0 = tile.r0;
+    const t0 = tile.t0;
     const nb32 = cols / 32;
-    const load_idx: usize = tid & 63;
-    const load_q: usize = tid >> 6;
+    const load_q: usize = tid & 3;
+    const load_idx: usize = tid >> 2;
     const wr = r0 + @as(u32, @intCast(load_idx));
     const wt = t0 + @as(u32, @intCast(load_idx));
     var acc: [4][4]f32 = @splat(@splat(0.0));
@@ -1487,23 +1519,25 @@ pub export fn mmq_f16(w_bytes: [*]addrspace(.global) const u8, x: [*]addrspace(.
         const c0 = @as(usize, b32) * 32 + load_q * 8;
         if (wr < rows) {
             const wv = loadU32x4A4(w_bytes + @as(usize, wr) * @as(usize, cols) * 2, c0 * 2);
-            inline for (0..4) |k| lds_mmq_wq[(load_q * 4 + k) * 64 + load_idx] = wv[k];
+            inline for (0..4) |k| lds_mmq_wq[(load_q * 4 + k) * MMQ_STRIDE + load_idx] = wv[k];
         } else {
-            inline for (0..4) |k| lds_mmq_wq[(load_q * 4 + k) * 64 + load_idx] = 0;
+            inline for (0..4) |k| lds_mmq_wq[(load_q * 4 + k) * MMQ_STRIDE + load_idx] = 0;
         }
         if (wt < ntok) {
             const xr = x + @as(usize, wt) * @as(usize, cols) + c0;
-            inline for (0..4) |k| lds_mmq_xq[(load_q * 4 + k) * 64 + load_idx] = f16x2ToU32(packF16x2(xr[k * 2], xr[k * 2 + 1]));
+            inline for (0..4) |k| lds_mmq_xq[(load_q * 4 + k) * MMQ_STRIDE + load_idx] = f16x2ToU32(packF16x2(xr[k * 2], xr[k * 2 + 1]));
         } else {
-            inline for (0..4) |k| lds_mmq_xq[(load_q * 4 + k) * 64 + load_idx] = 0;
+            inline for (0..4) |k| lds_mmq_xq[(load_q * 4 + k) * MMQ_STRIDE + load_idx] = 0;
         }
         barrier();
         inline for (0..16) |k| {
+            const wv4 = loadLdsU32x4(&lds_mmq_wq, k * MMQ_STRIDE + @as(usize, ty) * 4);
+            const xv4 = loadLdsU32x4(&lds_mmq_xq, k * MMQ_STRIDE + @as(usize, tx) * 4);
             var wv: [4]@Vector(2, f16) = undefined;
             var xv: [4]@Vector(2, f16) = undefined;
             inline for (0..4) |i| {
-                wv[i] = u32ToF16x2(lds_mmq_wq[k * 64 + ty + i * 16]);
-                xv[i] = u32ToF16x2(lds_mmq_xq[k * 64 + tx + i * 16]);
+                wv[i] = u32ToF16x2(wv4[i]);
+                xv[i] = u32ToF16x2(xv4[i]);
             }
             inline for (0..4) |rr| {
                 inline for (0..4) |tt| acc[rr][tt] = fdot2(wv[rr], xv[tt], acc[rr][tt]);
@@ -1512,10 +1546,10 @@ pub export fn mmq_f16(w_bytes: [*]addrspace(.global) const u8, x: [*]addrspace(.
         barrier();
     }
     inline for (0..4) |rr| {
-        const r = r0 + ty + @as(u32, rr) * 16;
+        const r = r0 + ty * 4 + @as(u32, rr);
         if (r < rows) {
             inline for (0..4) |tt| {
-                const t = t0 + tx + @as(u32, tt) * 16;
+                const t = t0 + tx * 4 + @as(u32, tt);
                 if (t < ntok) storeResult(out, @as(usize, t) * @as(usize, out_stride) + r, acc[rr][tt], accumulate, scale);
             }
         }
@@ -1565,11 +1599,12 @@ pub export fn mmq_bf16(w_bytes: [*]addrspace(.global) const u8, x: [*]addrspace(
     const tx: u32 = @intCast(@workItemId(0));
     const ty: u32 = @intCast(@workItemId(1));
     const tid: u32 = ty * 16 + tx;
-    const r0: u32 = @intCast(@workGroupId(0) * 64);
-    const t0: u32 = @intCast(@workGroupId(1) * 64);
+    const tile = swizzleTile2D(64, rows, ntok);
+    const r0 = tile.r0;
+    const t0 = tile.t0;
     const nb16 = cols / 16;
-    const load_idx: usize = tid & 63;
-    const load_q: usize = tid >> 6;
+    const load_q: usize = tid & 3;
+    const load_idx: usize = tid >> 2;
     const wr = r0 + @as(u32, @intCast(load_idx));
     const wt = t0 + @as(u32, @intCast(load_idx));
     var acc: [4][4]f32 = @splat(@splat(0.0));
@@ -1578,26 +1613,28 @@ pub export fn mmq_bf16(w_bytes: [*]addrspace(.global) const u8, x: [*]addrspace(
         const c0 = @as(usize, b16) * 16 + load_q * 4;
         if (wr < rows) {
             const wv = loadU32x2A4(w_bytes + @as(usize, wr) * @as(usize, cols) * 2, c0 * 2);
-            lds_mmq_wq[(load_q * 4 + 0) * 64 + load_idx] = @bitCast(bf16ToF32(@truncate(wv[0])));
-            lds_mmq_wq[(load_q * 4 + 1) * 64 + load_idx] = @bitCast(bf16ToF32(@truncate(wv[0] >> 16)));
-            lds_mmq_wq[(load_q * 4 + 2) * 64 + load_idx] = @bitCast(bf16ToF32(@truncate(wv[1])));
-            lds_mmq_wq[(load_q * 4 + 3) * 64 + load_idx] = @bitCast(bf16ToF32(@truncate(wv[1] >> 16)));
+            lds_mmq_wq[(load_q * 4 + 0) * MMQ_STRIDE + load_idx] = @bitCast(bf16ToF32(@truncate(wv[0])));
+            lds_mmq_wq[(load_q * 4 + 1) * MMQ_STRIDE + load_idx] = @bitCast(bf16ToF32(@truncate(wv[0] >> 16)));
+            lds_mmq_wq[(load_q * 4 + 2) * MMQ_STRIDE + load_idx] = @bitCast(bf16ToF32(@truncate(wv[1])));
+            lds_mmq_wq[(load_q * 4 + 3) * MMQ_STRIDE + load_idx] = @bitCast(bf16ToF32(@truncate(wv[1] >> 16)));
         } else {
-            inline for (0..4) |k| lds_mmq_wq[(load_q * 4 + k) * 64 + load_idx] = 0;
+            inline for (0..4) |k| lds_mmq_wq[(load_q * 4 + k) * MMQ_STRIDE + load_idx] = 0;
         }
         if (wt < ntok) {
             const xr = x + @as(usize, wt) * @as(usize, cols) + c0;
-            inline for (0..4) |k| lds_mmq_xq[(load_q * 4 + k) * 64 + load_idx] = @bitCast(xr[k]);
+            inline for (0..4) |k| lds_mmq_xq[(load_q * 4 + k) * MMQ_STRIDE + load_idx] = @bitCast(xr[k]);
         } else {
-            inline for (0..4) |k| lds_mmq_xq[(load_q * 4 + k) * 64 + load_idx] = 0;
+            inline for (0..4) |k| lds_mmq_xq[(load_q * 4 + k) * MMQ_STRIDE + load_idx] = 0;
         }
         barrier();
         inline for (0..16) |k| {
+            const wv4 = loadLdsU32x4(&lds_mmq_wq, k * MMQ_STRIDE + @as(usize, ty) * 4);
+            const xv4 = loadLdsU32x4(&lds_mmq_xq, k * MMQ_STRIDE + @as(usize, tx) * 4);
             var wv: [4]f32 = undefined;
             var xv: [4]f32 = undefined;
             inline for (0..4) |i| {
-                wv[i] = @bitCast(lds_mmq_wq[k * 64 + ty + i * 16]);
-                xv[i] = @bitCast(lds_mmq_xq[k * 64 + tx + i * 16]);
+                wv[i] = @bitCast(wv4[i]);
+                xv[i] = @bitCast(xv4[i]);
             }
             inline for (0..4) |rr| {
                 inline for (0..4) |tt| acc[rr][tt] = @mulAdd(f32, wv[rr], xv[tt], acc[rr][tt]);
@@ -1606,10 +1643,10 @@ pub export fn mmq_bf16(w_bytes: [*]addrspace(.global) const u8, x: [*]addrspace(
         barrier();
     }
     inline for (0..4) |rr| {
-        const r = r0 + ty + @as(u32, rr) * 16;
+        const r = r0 + ty * 4 + @as(u32, rr);
         if (r < rows) {
             inline for (0..4) |tt| {
-                const t = t0 + tx + @as(u32, tt) * 16;
+                const t = t0 + tx * 4 + @as(u32, tt);
                 if (t < ntok) storeResult(out, @as(usize, t) * @as(usize, out_stride) + r, acc[rr][tt], accumulate, scale);
             }
         }
@@ -2303,8 +2340,9 @@ inline fn mmqImpl(
     const tx: u32 = @intCast(@workItemId(0));
     const ty: u32 = @intCast(@workItemId(1));
     const tid: u32 = ty * 16 + tx;
-    const r0: u32 = @intCast(@workGroupId(0) * 64);
-    const t0: u32 = @intCast(@workGroupId(1) * 64);
+    const tile = swizzleTile2D(64, rows, ntok);
+    const r0 = tile.r0;
+    const t0 = tile.t0;
     const nb_q8 = cols / 32;
     const nb_k = cols / 256;
     const nb64 = cols / 64;
@@ -2323,8 +2361,8 @@ inline fn mmqImpl(
     };
 
     var acc: [4][4]f32 = @splat(@splat(0.0));
-    const load_idx: usize = tid & 63;
-    const load_q: usize = tid >> 6;
+    const load_q: usize = tid & 3;
+    const load_idx: usize = tid >> 2;
     const k0: usize = load_q * 2;
 
     var b64: u32 = 0;
@@ -2336,7 +2374,8 @@ inline fn mmqImpl(
             switch (kind) {
                 .q8_0 => inline for (0..2) |p| {
                     const blk = w_row + @as(usize, b32_0 + p) * 34;
-                    inline for (0..2) |k| lds_mmq_wq[(p * 8 + k0 + k) * 64 + load_idx] = loadU32A2(blk, 2 + (k0 + k) * 4);
+                    const wv = loadU32x2A2(blk, 2 + k0 * 4);
+                    inline for (0..2) |k| lds_mmq_wq[(p * 8 + k0 + k) * MMQ_STRIDE + load_idx] = wv[k];
                     if (load_q == 0) {
                         lds_mmq_wd[p * 64 + load_idx] = f16ToF32(loadU16A2(blk, 0));
                         lds_mmq_wm[p * 64 + load_idx] = 0.0;
@@ -2345,8 +2384,8 @@ inline fn mmqImpl(
                 .q4_0 => inline for (0..2) |p| {
                     const blk = w_row + @as(usize, b32_0 + p) * 18;
                     const w = loadU32A2(blk, 2 + load_q * 4);
-                    lds_mmq_wq[(p * 8 + load_q) * 64 + load_idx] = w & 0x0F0F0F0F;
-                    lds_mmq_wq[(p * 8 + 4 + load_q) * 64 + load_idx] = (w >> 4) & 0x0F0F0F0F;
+                    lds_mmq_wq[(p * 8 + load_q) * MMQ_STRIDE + load_idx] = w & 0x0F0F0F0F;
+                    lds_mmq_wq[(p * 8 + 4 + load_q) * MMQ_STRIDE + load_idx] = (w >> 4) & 0x0F0F0F0F;
                     if (load_q == 0) {
                         const d = f16ToF32(loadU16A2(blk, 0));
                         lds_mmq_wd[p * 64 + load_idx] = d;
@@ -2356,8 +2395,8 @@ inline fn mmqImpl(
                 .q4_1 => inline for (0..2) |p| {
                     const blk = w_row + @as(usize, b32_0 + p) * 20;
                     const w = loadU32A4(blk, 4 + load_q * 4);
-                    lds_mmq_wq[(p * 8 + load_q) * 64 + load_idx] = w & 0x0F0F0F0F;
-                    lds_mmq_wq[(p * 8 + 4 + load_q) * 64 + load_idx] = (w >> 4) & 0x0F0F0F0F;
+                    lds_mmq_wq[(p * 8 + load_q) * MMQ_STRIDE + load_idx] = w & 0x0F0F0F0F;
+                    lds_mmq_wq[(p * 8 + 4 + load_q) * MMQ_STRIDE + load_idx] = (w >> 4) & 0x0F0F0F0F;
                     if (load_q == 0) {
                         const dm = loadU32A4(blk, 0);
                         lds_mmq_wd[p * 64 + load_idx] = f16ToF32(@truncate(dm));
@@ -2368,8 +2407,8 @@ inline fn mmqImpl(
                     const blk = w_row + @as(usize, b32_0 + p) * 22;
                     const qh = loadU32A2(blk, 2);
                     const w = loadU32A2(blk, 6 + load_q * 4);
-                    lds_mmq_wq[(p * 8 + load_q) * 64 + load_idx] = (w & 0x0F0F0F0F) | (spread4Bits(qh >> @as(u5, @intCast(load_q * 4))) << 4);
-                    lds_mmq_wq[(p * 8 + 4 + load_q) * 64 + load_idx] = ((w >> 4) & 0x0F0F0F0F) | (spread4Bits(qh >> @as(u5, @intCast(16 + load_q * 4))) << 4);
+                    lds_mmq_wq[(p * 8 + load_q) * MMQ_STRIDE + load_idx] = (w & 0x0F0F0F0F) | (spread4Bits(qh >> @as(u5, @intCast(load_q * 4))) << 4);
+                    lds_mmq_wq[(p * 8 + 4 + load_q) * MMQ_STRIDE + load_idx] = ((w >> 4) & 0x0F0F0F0F) | (spread4Bits(qh >> @as(u5, @intCast(16 + load_q * 4))) << 4);
                     if (load_q == 0) {
                         const d = f16ToF32(loadU16A2(blk, 0));
                         lds_mmq_wd[p * 64 + load_idx] = d;
@@ -2380,8 +2419,8 @@ inline fn mmqImpl(
                     const blk = w_row + @as(usize, b32_0 + p) * 24;
                     const qh = loadU32A4(blk, 4);
                     const w = loadU32A4(blk, 8 + load_q * 4);
-                    lds_mmq_wq[(p * 8 + load_q) * 64 + load_idx] = (w & 0x0F0F0F0F) | (spread4Bits(qh >> @as(u5, @intCast(load_q * 4))) << 4);
-                    lds_mmq_wq[(p * 8 + 4 + load_q) * 64 + load_idx] = ((w >> 4) & 0x0F0F0F0F) | (spread4Bits(qh >> @as(u5, @intCast(16 + load_q * 4))) << 4);
+                    lds_mmq_wq[(p * 8 + load_q) * MMQ_STRIDE + load_idx] = (w & 0x0F0F0F0F) | (spread4Bits(qh >> @as(u5, @intCast(load_q * 4))) << 4);
+                    lds_mmq_wq[(p * 8 + 4 + load_q) * MMQ_STRIDE + load_idx] = ((w >> 4) & 0x0F0F0F0F) | (spread4Bits(qh >> @as(u5, @intCast(16 + load_q * 4))) << 4);
                     if (load_q == 0) {
                         const dm = loadU32A4(blk, 0);
                         lds_mmq_wd[p * 64 + load_idx] = f16ToF32(@truncate(dm));
@@ -2391,8 +2430,8 @@ inline fn mmqImpl(
                 .iq4_nl => inline for (0..2) |p| {
                     const blk = w_row + @as(usize, b32_0 + p) * 18;
                     const pair = unpackIq4Pair(loadU32A2(blk, 2 + load_q * 4));
-                    lds_mmq_wq[(p * 8 + load_q) * 64 + load_idx] = pair.lo;
-                    lds_mmq_wq[(p * 8 + 4 + load_q) * 64 + load_idx] = pair.hi;
+                    lds_mmq_wq[(p * 8 + load_q) * MMQ_STRIDE + load_idx] = pair.lo;
+                    lds_mmq_wq[(p * 8 + 4 + load_q) * MMQ_STRIDE + load_idx] = pair.hi;
                     if (load_q == 0) {
                         lds_mmq_wd[p * 64 + load_idx] = f16ToF32(loadU16A2(blk, 0));
                         lds_mmq_wm[p * 64 + load_idx] = 0.0;
@@ -2410,7 +2449,7 @@ inline fn mmqImpl(
                         const m = m0 + p;
                         const q_off = 16 + @as(usize, half) * 32 + od + off8;
                         const sh: u5 = @intCast(m * 2);
-                        inline for (0..2) |k| lds_mmq_wq[(p * 8 + k0 + k) * 64 + load_idx] = (loadU32A4(blk, q_off + k * 4) >> sh) & 0x03030303;
+                        inline for (0..2) |k| lds_mmq_wq[(p * 8 + k0 + k) * MMQ_STRIDE + load_idx] = (loadU32A4(blk, q_off + k * 4) >> sh) & 0x03030303;
                     }
                     if (load_q == 0) {
                         const dm = loadU32A4(blk, 80);
@@ -2442,7 +2481,7 @@ inline fn mmqImpl(
                         inline for (0..2) |k| {
                             const q2 = (loadU32A2(blk, q_off + k * 4) >> sh) & 0x03030303;
                             const inv_hm = ((loadU32A2(blk, od + off8 + k * 4) ^ 0xFFFFFFFF) >> hsh) & 0x01010101;
-                            lds_mmq_wq[(p * 8 + k0 + k) * 64 + load_idx] = q2 | (inv_hm * 0xFC);
+                            lds_mmq_wq[(p * 8 + k0 + k) * MMQ_STRIDE + load_idx] = q2 | (inv_hm * 0xFC);
                         }
                     }
                     if (load_q == 0) {
@@ -2459,8 +2498,8 @@ inline fn mmqImpl(
                     const blk = w_row + @as(usize, b) * 144;
                     const wv = loadU32x2A4(blk + 16 + @as(usize, chunk) * 32 + k0 * 4, 0);
                     inline for (0..2) |k| {
-                        lds_mmq_wq[(k0 + k) * 64 + load_idx] = wv[k] & 0x0F0F0F0F;
-                        lds_mmq_wq[(8 + k0 + k) * 64 + load_idx] = (wv[k] >> 4) & 0x0F0F0F0F;
+                        lds_mmq_wq[(k0 + k) * MMQ_STRIDE + load_idx] = wv[k] & 0x0F0F0F0F;
+                        lds_mmq_wq[(8 + k0 + k) * MMQ_STRIDE + load_idx] = (wv[k] >> 4) & 0x0F0F0F0F;
                     }
                     if (load_q == 0) {
                         const dm = loadU32A4(blk, 0);
@@ -2482,8 +2521,8 @@ inline fn mmqImpl(
                     const hv = loadU32x2A4(blk + 16 + k0 * 4, 0);
                     inline for (0..2) |k| {
                         const h = hv[k] >> sh0;
-                        lds_mmq_wq[(k0 + k) * 64 + load_idx] = (wv[k] & 0x0F0F0F0F) | ((h & 0x01010101) << 4);
-                        lds_mmq_wq[(8 + k0 + k) * 64 + load_idx] = ((wv[k] >> 4) & 0x0F0F0F0F) | (((h >> 1) & 0x01010101) << 4);
+                        lds_mmq_wq[(k0 + k) * MMQ_STRIDE + load_idx] = (wv[k] & 0x0F0F0F0F) | ((h & 0x01010101) << 4);
+                        lds_mmq_wq[(8 + k0 + k) * MMQ_STRIDE + load_idx] = ((wv[k] >> 4) & 0x0F0F0F0F) | (((h >> 1) & 0x01010101) << 4);
                     }
                     if (load_q == 0) {
                         const dm = loadU32A4(blk, 0);
@@ -2506,11 +2545,12 @@ inline fn mmqImpl(
                         const ql = blk + @as(usize, half) * 64 + (if (m == 1 or m == 3) @as(usize, 32) else 0) + k0 * 4;
                         const qh = blk + 128 + @as(usize, half) * 32 + k0 * 4;
                         const msh: u5 = @intCast(m * 2);
+                        const wlv = loadU32x2A2(ql, 0);
+                        const qhv = loadU32x2A2(qh, 0);
                         inline for (0..2) |k| {
-                            const wl = loadU32A2(ql, k * 4);
-                            const nib = if (m < 2) (wl & 0x0F0F0F0F) else ((wl >> 4) & 0x0F0F0F0F);
-                            const hb = ((loadU32A2(qh, k * 4) >> msh) & 0x03030303) << 4;
-                            lds_mmq_wq[(p * 8 + k0 + k) * 64 + load_idx] = sub32Bytes(nib | hb);
+                            const nib = if (m < 2) (wlv[k] & 0x0F0F0F0F) else ((wlv[k] >> 4) & 0x0F0F0F0F);
+                            const hb = ((qhv[k] >> msh) & 0x03030303) << 4;
+                            lds_mmq_wq[(p * 8 + k0 + k) * MMQ_STRIDE + load_idx] = sub32Bytes(nib | hb);
                         }
                     }
                     if (load_q == 0) {
@@ -2531,8 +2571,8 @@ inline fn mmqImpl(
                     inline for (0..2) |p| {
                         const ib = ib0 + p;
                         const pair = unpackIq4Pair(loadU32A4(blk + 8 + @as(usize, ib) * 16, load_q * 4));
-                        lds_mmq_wq[(p * 8 + load_q) * 64 + load_idx] = pair.lo;
-                        lds_mmq_wq[(p * 8 + 4 + load_q) * 64 + load_idx] = pair.hi;
+                        lds_mmq_wq[(p * 8 + load_q) * MMQ_STRIDE + load_idx] = pair.lo;
+                        lds_mmq_wq[(p * 8 + 4 + load_q) * MMQ_STRIDE + load_idx] = pair.hi;
                     }
                     if (load_q == 0) {
                         const hdr0 = loadU32A4(blk, 0);
@@ -2550,7 +2590,7 @@ inline fn mmqImpl(
             }
         } else {
             inline for (0..2) |p| {
-                inline for (0..2) |k| lds_mmq_wq[(p * 8 + k0 + k) * 64 + load_idx] = 0;
+                inline for (0..2) |k| lds_mmq_wq[(p * 8 + k0 + k) * MMQ_STRIDE + load_idx] = 0;
                 if (load_q == 0) {
                     lds_mmq_wd[p * 64 + load_idx] = 0.0;
                     lds_mmq_wm[p * 64 + load_idx] = 0.0;
@@ -2566,7 +2606,8 @@ inline fn mmqImpl(
         if (wt < ntok) {
             inline for (0..2) |p| {
                 const xb = &qx[@as(usize, wt) * @as(usize, nb_q8) + b32_0 + p];
-                inline for (0..2) |k| lds_mmq_xq[(p * 8 + k0 + k) * 64 + load_idx] = xb.q[k0 + k];
+                const xv2 = @as(*align(4) addrspace(.global) const @Vector(2, u32), @ptrCast(&xb.q[k0])).*;
+                inline for (0..2) |k| lds_mmq_xq[(p * 8 + k0 + k) * MMQ_STRIDE + load_idx] = xv2[k];
                 if (load_q == 0) {
                     lds_mmq_xd[p * 64 + load_idx] = xb.d;
                     lds_mmq_xs[p * 64 + load_idx] = xb.s;
@@ -2574,7 +2615,7 @@ inline fn mmqImpl(
             }
         } else {
             inline for (0..2) |p| {
-                inline for (0..2) |k| lds_mmq_xq[(p * 8 + k0 + k) * 64 + load_idx] = 0;
+                inline for (0..2) |k| lds_mmq_xq[(p * 8 + k0 + k) * MMQ_STRIDE + load_idx] = 0;
                 if (load_q == 0) {
                     lds_mmq_xd[p * 64 + load_idx] = 0.0;
                     lds_mmq_xs[p * 64 + load_idx] = 0.0;
@@ -2583,114 +2624,92 @@ inline fn mmqImpl(
         }
         barrier();
 
+        const r_lds: usize = @as(usize, ty) * 4;
+        const t_lds: usize = @as(usize, tx) * 4;
         inline for (0..2) |p| {
+            const xdv = loadLdsF32x4(&lds_mmq_xd, p * 64 + t_lds);
             if (kind == .q6_k or kind == .q3_k) {
                 var isum: [4][4]i32 = @splat(@splat(0));
                 inline for (0..4) |k| {
-                    var wv: [4]u32 = undefined;
-                    var xv: [4]u32 = undefined;
-                    inline for (0..4) |i| {
-                        wv[i] = lds_mmq_wq[(p * 8 + k) * 64 + ty + i * 16];
-                        xv[i] = lds_mmq_xq[(p * 8 + k) * 64 + tx + i * 16];
-                    }
+                    const wv = loadLdsU32x4(&lds_mmq_wq, (p * 8 + k) * MMQ_STRIDE + r_lds);
+                    const xv = loadLdsU32x4(&lds_mmq_xq, (p * 8 + k) * MMQ_STRIDE + t_lds);
                     inline for (0..4) |rr| {
                         inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
                     }
                 }
+                const wdv0 = loadLdsF32x4(&lds_mmq_wd, p * 64 + r_lds);
                 inline for (0..4) |rr| {
-                    const wd0 = lds_mmq_wd[p * 64 + ty + rr * 16];
                     inline for (0..4) |tt| {
-                        const xd = lds_mmq_xd[p * 64 + tx + tt * 16];
-                        acc[rr][tt] += (wd0 * xd) * @as(f32, @floatFromInt(isum[rr][tt]));
+                        acc[rr][tt] = @mulAdd(f32, wdv0[rr] * xdv[tt], @floatFromInt(isum[rr][tt]), acc[rr][tt]);
                     }
                 }
                 isum = @splat(@splat(0));
                 inline for (4..8) |k| {
-                    var wv: [4]u32 = undefined;
-                    var xv: [4]u32 = undefined;
-                    inline for (0..4) |i| {
-                        wv[i] = lds_mmq_wq[(p * 8 + k) * 64 + ty + i * 16];
-                        xv[i] = lds_mmq_xq[(p * 8 + k) * 64 + tx + i * 16];
-                    }
+                    const wv = loadLdsU32x4(&lds_mmq_wq, (p * 8 + k) * MMQ_STRIDE + r_lds);
+                    const xv = loadLdsU32x4(&lds_mmq_xq, (p * 8 + k) * MMQ_STRIDE + t_lds);
                     inline for (0..4) |rr| {
                         inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
                     }
                 }
+                const wdv1 = loadLdsF32x4(&lds_mmq_wm, p * 64 + r_lds);
                 inline for (0..4) |rr| {
-                    const wd1 = lds_mmq_wm[p * 64 + ty + rr * 16];
                     inline for (0..4) |tt| {
-                        const xd = lds_mmq_xd[p * 64 + tx + tt * 16];
-                        acc[rr][tt] += (wd1 * xd) * @as(f32, @floatFromInt(isum[rr][tt]));
+                        acc[rr][tt] = @mulAdd(f32, wdv1[rr] * xdv[tt], @floatFromInt(isum[rr][tt]), acc[rr][tt]);
                     }
                 }
             } else if (kind == .q2_k) {
                 var isum: [4][4]i32 = @splat(@splat(0));
                 var xsum: [4]i32 = @splat(0);
                 inline for (0..4) |k| {
-                    var wv: [4]u32 = undefined;
-                    var xv: [4]u32 = undefined;
-                    inline for (0..4) |i| {
-                        wv[i] = lds_mmq_wq[(p * 8 + k) * 64 + ty + i * 16];
-                        xv[i] = lds_mmq_xq[(p * 8 + k) * 64 + tx + i * 16];
-                    }
+                    const wv = loadLdsU32x4(&lds_mmq_wq, (p * 8 + k) * MMQ_STRIDE + r_lds);
+                    const xv = loadLdsU32x4(&lds_mmq_xq, (p * 8 + k) * MMQ_STRIDE + t_lds);
                     inline for (0..4) |tt| xsum[tt] = sdot4(0x01010101, xv[tt], xsum[tt]);
                     inline for (0..4) |rr| {
                         inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
                     }
                 }
+                const wdv0 = loadLdsF32x4(&lds_mmq_wd, p * 64 + r_lds);
+                const mnv0 = loadLdsF32x4(&lds_mmq_q2m, (p * 2 + 0) * 64 + r_lds);
                 inline for (0..4) |rr| {
-                    const wd0 = lds_mmq_wd[p * 64 + ty + rr * 16];
-                    const mn0 = lds_mmq_q2m[(p * 2 + 0) * 64 + ty + rr * 16];
                     inline for (0..4) |tt| {
-                        const xd = lds_mmq_xd[p * 64 + tx + tt * 16];
-                        acc[rr][tt] += (wd0 * @as(f32, @floatFromInt(isum[rr][tt])) - mn0 * @as(f32, @floatFromInt(xsum[tt]))) * xd;
+                        acc[rr][tt] = @mulAdd(f32, @mulAdd(f32, wdv0[rr], @floatFromInt(isum[rr][tt]), -mnv0[rr] * @as(f32, @floatFromInt(xsum[tt]))), xdv[tt], acc[rr][tt]);
                     }
                 }
                 isum = @splat(@splat(0));
                 xsum = @splat(0);
                 inline for (4..8) |k| {
-                    var wv: [4]u32 = undefined;
-                    var xv: [4]u32 = undefined;
-                    inline for (0..4) |i| {
-                        wv[i] = lds_mmq_wq[(p * 8 + k) * 64 + ty + i * 16];
-                        xv[i] = lds_mmq_xq[(p * 8 + k) * 64 + tx + i * 16];
-                    }
+                    const wv = loadLdsU32x4(&lds_mmq_wq, (p * 8 + k) * MMQ_STRIDE + r_lds);
+                    const xv = loadLdsU32x4(&lds_mmq_xq, (p * 8 + k) * MMQ_STRIDE + t_lds);
                     inline for (0..4) |tt| xsum[tt] = sdot4(0x01010101, xv[tt], xsum[tt]);
                     inline for (0..4) |rr| {
                         inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
                     }
                 }
+                const wdv1 = loadLdsF32x4(&lds_mmq_wm, p * 64 + r_lds);
+                const mnv1 = loadLdsF32x4(&lds_mmq_q2m, (p * 2 + 1) * 64 + r_lds);
                 inline for (0..4) |rr| {
-                    const wd1 = lds_mmq_wm[p * 64 + ty + rr * 16];
-                    const mn1 = lds_mmq_q2m[(p * 2 + 1) * 64 + ty + rr * 16];
                     inline for (0..4) |tt| {
-                        const xd = lds_mmq_xd[p * 64 + tx + tt * 16];
-                        acc[rr][tt] += (wd1 * @as(f32, @floatFromInt(isum[rr][tt])) - mn1 * @as(f32, @floatFromInt(xsum[tt]))) * xd;
+                        acc[rr][tt] = @mulAdd(f32, @mulAdd(f32, wdv1[rr], @floatFromInt(isum[rr][tt]), -mnv1[rr] * @as(f32, @floatFromInt(xsum[tt]))), xdv[tt], acc[rr][tt]);
                     }
                 }
             } else {
                 var isum: [4][4]i32 = @splat(@splat(0));
                 inline for (0..8) |k| {
-                    var wv: [4]u32 = undefined;
-                    var xv: [4]u32 = undefined;
-                    inline for (0..4) |i| {
-                        wv[i] = lds_mmq_wq[(p * 8 + k) * 64 + ty + i * 16];
-                        xv[i] = lds_mmq_xq[(p * 8 + k) * 64 + tx + i * 16];
-                    }
+                    const wv = loadLdsU32x4(&lds_mmq_wq, (p * 8 + k) * MMQ_STRIDE + r_lds);
+                    const xv = loadLdsU32x4(&lds_mmq_xq, (p * 8 + k) * MMQ_STRIDE + t_lds);
                     inline for (0..4) |rr| {
                         inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
                     }
                 }
+                const wdv = loadLdsF32x4(&lds_mmq_wd, p * 64 + r_lds);
+                const wmv = loadLdsF32x4(&lds_mmq_wm, p * 64 + r_lds);
+                const xsv = loadLdsF32x4(&lds_mmq_xs, p * 64 + t_lds);
                 inline for (0..4) |rr| {
-                    const wd = lds_mmq_wd[p * 64 + ty + rr * 16];
-                    const wm = lds_mmq_wm[p * 64 + ty + rr * 16];
                     inline for (0..4) |tt| {
-                        const xd = lds_mmq_xd[p * 64 + tx + tt * 16];
-                        const xs = lds_mmq_xs[p * 64 + tx + tt * 16];
                         if (kind == .q4_k or kind == .q5_k or kind == .q4_0 or kind == .q4_1 or kind == .q5_0 or kind == .q5_1) {
-                            acc[rr][tt] += (wd * xd) * @as(f32, @floatFromInt(isum[rr][tt])) - wm * xs;
+                            acc[rr][tt] = @mulAdd(f32, wdv[rr] * xdv[tt], @floatFromInt(isum[rr][tt]), @mulAdd(f32, -wmv[rr], xsv[tt], acc[rr][tt]));
                         } else {
-                            acc[rr][tt] += (wd * xd) * @as(f32, @floatFromInt(isum[rr][tt]));
+                            acc[rr][tt] = @mulAdd(f32, wdv[rr] * xdv[tt], @floatFromInt(isum[rr][tt]), acc[rr][tt]);
                         }
                     }
                 }
@@ -2700,10 +2719,10 @@ inline fn mmqImpl(
     }
 
     inline for (0..4) |rr| {
-        const r = r0 + ty + @as(u32, rr) * 16;
+        const r = r0 + ty * 4 + @as(u32, rr);
         if (r < rows) {
             inline for (0..4) |tt| {
-                const t = t0 + tx + @as(u32, tt) * 16;
+                const t = t0 + tx * 4 + @as(u32, tt);
                 if (t < ntok) storeResult(out, @as(usize, t) * @as(usize, out_stride) + r, acc[rr][tt], accumulate, scale);
             }
         }
@@ -2750,12 +2769,12 @@ pub export fn mmq_iq4_xs(w: [*]addrspace(.global) const u8, qx: [*]addrspace(.gl
 // ---------------------------------------------------------------------------
 // Wide 128x64x64 Single-Buffered DP4A MMQ (halves X activation traffic vs 64x64)
 
-var lds_m128_wq: [16 * 128]u32 addrspace(.shared) = undefined;
-var lds_m128_wd: [2 * 128]f32 addrspace(.shared) = undefined;
-var lds_m128_wm: [2 * 128]f32 addrspace(.shared) = undefined;
-var lds_m128_xq: [16 * 64]u32 addrspace(.shared) = undefined;
-var lds_m128_xd: [2 * 64]f32 addrspace(.shared) = undefined;
-var lds_m128_xs: [2 * 64]f32 addrspace(.shared) = undefined;
+var lds_m128_wq: [16 * M128_W_STRIDE]u32 align(16) addrspace(.shared) = undefined;
+var lds_m128_wd: [2 * 128]f32 align(16) addrspace(.shared) = undefined;
+var lds_m128_wm: [2 * 128]f32 align(16) addrspace(.shared) = undefined;
+var lds_m128_xq: [16 * MMQ_STRIDE]u32 align(16) addrspace(.shared) = undefined;
+var lds_m128_xd: [2 * 64]f32 align(16) addrspace(.shared) = undefined;
+var lds_m128_xs: [2 * 64]f32 align(16) addrspace(.shared) = undefined;
 
 const Mmq128Kind = enum { q4_k, q6_k, q8_0, q4_0 };
 
@@ -2775,8 +2794,9 @@ inline fn mmq128Impl(
     const tx: u32 = @intCast(@workItemId(0));
     const ty: u32 = @intCast(@workItemId(1));
     const tid: u32 = ty * 16 + tx;
-    const r0: u32 = @intCast(@workGroupId(0) * 128);
-    const t0: u32 = @intCast(@workGroupId(1) * 64);
+    const tile = swizzleTile2D(128, rows, ntok);
+    const r0 = tile.r0;
+    const t0 = tile.t0;
     const nb_q8 = cols / 32;
     const nb_k = cols / 256;
     const nb64 = cols / 64;
@@ -2788,8 +2808,8 @@ inline fn mmq128Impl(
     };
 
     var acc: [2][4][4]f32 = @splat(@splat(@splat(0.0)));
-    const load_idx: usize = tid & 63;
-    const load_q: usize = tid >> 6;
+    const load_q: usize = tid & 3;
+    const load_idx: usize = tid >> 2;
     const k0: usize = load_q * 2;
 
     var b64: u32 = 0;
@@ -2803,7 +2823,8 @@ inline fn mmq128Impl(
                 switch (kind) {
                     .q8_0 => inline for (0..2) |p| {
                         const blk = w_row + @as(usize, b32_0 + p) * 34;
-                        inline for (0..2) |k| lds_m128_wq[(p * 8 + k0 + k) * 128 + dst_r] = loadU32A2(blk, 2 + (k0 + k) * 4);
+                        const wv = loadU32x2A2(blk, 2 + k0 * 4);
+                        inline for (0..2) |k| lds_m128_wq[(p * 8 + k0 + k) * M128_W_STRIDE + dst_r] = wv[k];
                         if (load_q == 0) {
                             lds_m128_wd[p * 128 + dst_r] = f16ToF32(loadU16A2(blk, 0));
                             lds_m128_wm[p * 128 + dst_r] = 0.0;
@@ -2812,8 +2833,8 @@ inline fn mmq128Impl(
                     .q4_0 => inline for (0..2) |p| {
                         const blk = w_row + @as(usize, b32_0 + p) * 18;
                         const w = loadU32A2(blk, 2 + load_q * 4);
-                        lds_m128_wq[(p * 8 + load_q) * 128 + dst_r] = w & 0x0F0F0F0F;
-                        lds_m128_wq[(p * 8 + 4 + load_q) * 128 + dst_r] = (w >> 4) & 0x0F0F0F0F;
+                        lds_m128_wq[(p * 8 + load_q) * M128_W_STRIDE + dst_r] = w & 0x0F0F0F0F;
+                        lds_m128_wq[(p * 8 + 4 + load_q) * M128_W_STRIDE + dst_r] = (w >> 4) & 0x0F0F0F0F;
                         if (load_q == 0) {
                             const d = f16ToF32(loadU16A2(blk, 0));
                             lds_m128_wd[p * 128 + dst_r] = d;
@@ -2826,8 +2847,8 @@ inline fn mmq128Impl(
                         const blk = w_row + @as(usize, b) * 144;
                         const wv = loadU32x2A4(blk + 16 + @as(usize, chunk) * 32 + k0 * 4, 0);
                         inline for (0..2) |k| {
-                            lds_m128_wq[(k0 + k) * 128 + dst_r] = wv[k] & 0x0F0F0F0F;
-                            lds_m128_wq[(8 + k0 + k) * 128 + dst_r] = (wv[k] >> 4) & 0x0F0F0F0F;
+                            lds_m128_wq[(k0 + k) * M128_W_STRIDE + dst_r] = wv[k] & 0x0F0F0F0F;
+                            lds_m128_wq[(8 + k0 + k) * M128_W_STRIDE + dst_r] = (wv[k] >> 4) & 0x0F0F0F0F;
                         }
                         if (load_q == 0) {
                             const dm = loadU32A4(blk, 0);
@@ -2850,11 +2871,12 @@ inline fn mmq128Impl(
                             const ql = blk + @as(usize, half) * 64 + (if (m == 1 or m == 3) @as(usize, 32) else 0) + k0 * 4;
                             const qh = blk + 128 + @as(usize, half) * 32 + k0 * 4;
                             const msh: u5 = @intCast(m * 2);
+                            const wlv = loadU32x2A2(ql, 0);
+                            const qhv = loadU32x2A2(qh, 0);
                             inline for (0..2) |k| {
-                                const wl = loadU32A2(ql, k * 4);
-                                const nib = if (m < 2) (wl & 0x0F0F0F0F) else ((wl >> 4) & 0x0F0F0F0F);
-                                const hb = ((loadU32A2(qh, k * 4) >> msh) & 0x03030303) << 4;
-                                lds_m128_wq[(p * 8 + k0 + k) * 128 + dst_r] = sub32Bytes(nib | hb);
+                                const nib = if (m < 2) (wlv[k] & 0x0F0F0F0F) else ((wlv[k] >> 4) & 0x0F0F0F0F);
+                                const hb = ((qhv[k] >> msh) & 0x03030303) << 4;
+                                lds_m128_wq[(p * 8 + k0 + k) * M128_W_STRIDE + dst_r] = sub32Bytes(nib | hb);
                             }
                         }
                         if (load_q == 0) {
@@ -2871,7 +2893,7 @@ inline fn mmq128Impl(
                 }
             } else {
                 inline for (0..2) |p| {
-                    inline for (0..2) |k| lds_m128_wq[(p * 8 + k0 + k) * 128 + dst_r] = 0;
+                    inline for (0..2) |k| lds_m128_wq[(p * 8 + k0 + k) * M128_W_STRIDE + dst_r] = 0;
                     if (load_q == 0) {
                         lds_m128_wd[p * 128 + dst_r] = 0.0;
                         lds_m128_wm[p * 128 + dst_r] = 0.0;
@@ -2884,7 +2906,8 @@ inline fn mmq128Impl(
         if (wt < ntok) {
             inline for (0..2) |p| {
                 const xb = &qx[@as(usize, wt) * @as(usize, nb_q8) + b32_0 + p];
-                inline for (0..2) |k| lds_m128_xq[(p * 8 + k0 + k) * 64 + load_idx] = xb.q[k0 + k];
+                const xv2 = @as(*align(4) addrspace(.global) const @Vector(2, u32), @ptrCast(&xb.q[k0])).*;
+                inline for (0..2) |k| lds_m128_xq[(p * 8 + k0 + k) * MMQ_STRIDE + load_idx] = xv2[k];
                 if (load_q == 0) {
                     lds_m128_xd[p * 64 + load_idx] = xb.d;
                     lds_m128_xs[p * 64 + load_idx] = xb.s;
@@ -2892,7 +2915,7 @@ inline fn mmq128Impl(
             }
         } else {
             inline for (0..2) |p| {
-                inline for (0..2) |k| lds_m128_xq[(p * 8 + k0 + k) * 64 + load_idx] = 0;
+                inline for (0..2) |k| lds_m128_xq[(p * 8 + k0 + k) * MMQ_STRIDE + load_idx] = 0;
                 if (load_q == 0) {
                     lds_m128_xd[p * 64 + load_idx] = 0.0;
                     lds_m128_xs[p * 64 + load_idx] = 0.0;
@@ -2901,74 +2924,62 @@ inline fn mmq128Impl(
         }
         barrier();
 
+        const r_lds: usize = @as(usize, ty) * 4;
+        const t_lds: usize = @as(usize, tx) * 4;
         inline for (0..2) |p| {
+            const xdv = loadLdsF32x4(&lds_m128_xd, p * 64 + t_lds);
             if (kind == .q6_k) {
                 var isum: [4][4]i32 = undefined;
                 inline for (0..2) |rh| {
                     isum = @splat(@splat(0));
                     inline for (0..4) |k| {
-                        var wv: [4]u32 = undefined;
-                        var xv: [4]u32 = undefined;
-                        inline for (0..4) |i| {
-                            wv[i] = lds_m128_wq[(p * 8 + k) * 128 + rh * 64 + ty + i * 16];
-                            xv[i] = lds_m128_xq[(p * 8 + k) * 64 + tx + i * 16];
-                        }
+                        const wv = loadLdsU32x4(&lds_m128_wq, (p * 8 + k) * M128_W_STRIDE + rh * 64 + r_lds);
+                        const xv = loadLdsU32x4(&lds_m128_xq, (p * 8 + k) * MMQ_STRIDE + t_lds);
                         inline for (0..4) |rr| {
                             inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
                         }
                     }
+                    const wdv0 = loadLdsF32x4(&lds_m128_wd, p * 128 + rh * 64 + r_lds);
                     inline for (0..4) |rr| {
-                        const wd0 = lds_m128_wd[p * 128 + rh * 64 + ty + rr * 16];
                         inline for (0..4) |tt| {
-                            const xd = lds_m128_xd[p * 64 + tx + tt * 16];
-                            acc[rh][rr][tt] += (wd0 * xd) * @as(f32, @floatFromInt(isum[rr][tt]));
+                            acc[rh][rr][tt] = @mulAdd(f32, wdv0[rr] * xdv[tt], @floatFromInt(isum[rr][tt]), acc[rh][rr][tt]);
                         }
                     }
                     isum = @splat(@splat(0));
                     inline for (4..8) |k| {
-                        var wv: [4]u32 = undefined;
-                        var xv: [4]u32 = undefined;
-                        inline for (0..4) |i| {
-                            wv[i] = lds_m128_wq[(p * 8 + k) * 128 + rh * 64 + ty + i * 16];
-                            xv[i] = lds_m128_xq[(p * 8 + k) * 64 + tx + i * 16];
-                        }
+                        const wv = loadLdsU32x4(&lds_m128_wq, (p * 8 + k) * M128_W_STRIDE + rh * 64 + r_lds);
+                        const xv = loadLdsU32x4(&lds_m128_xq, (p * 8 + k) * MMQ_STRIDE + t_lds);
                         inline for (0..4) |rr| {
                             inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
                         }
                     }
+                    const wdv1 = loadLdsF32x4(&lds_m128_wm, p * 128 + rh * 64 + r_lds);
                     inline for (0..4) |rr| {
-                        const wd1 = lds_m128_wm[p * 128 + rh * 64 + ty + rr * 16];
                         inline for (0..4) |tt| {
-                            const xd = lds_m128_xd[p * 64 + tx + tt * 16];
-                            acc[rh][rr][tt] += (wd1 * xd) * @as(f32, @floatFromInt(isum[rr][tt]));
+                            acc[rh][rr][tt] = @mulAdd(f32, wdv1[rr] * xdv[tt], @floatFromInt(isum[rr][tt]), acc[rh][rr][tt]);
                         }
                     }
                 }
             } else {
+                const xsv = loadLdsF32x4(&lds_m128_xs, p * 64 + t_lds);
                 var isum: [4][4]i32 = undefined;
                 inline for (0..2) |rh| {
                     isum = @splat(@splat(0));
                     inline for (0..8) |k| {
-                        var wv: [4]u32 = undefined;
-                        var xv: [4]u32 = undefined;
-                        inline for (0..4) |i| {
-                            wv[i] = lds_m128_wq[(p * 8 + k) * 128 + rh * 64 + ty + i * 16];
-                            xv[i] = lds_m128_xq[(p * 8 + k) * 64 + tx + i * 16];
-                        }
+                        const wv = loadLdsU32x4(&lds_m128_wq, (p * 8 + k) * M128_W_STRIDE + rh * 64 + r_lds);
+                        const xv = loadLdsU32x4(&lds_m128_xq, (p * 8 + k) * MMQ_STRIDE + t_lds);
                         inline for (0..4) |rr| {
                             inline for (0..4) |tt| isum[rr][tt] = sdot4(wv[rr], xv[tt], isum[rr][tt]);
                         }
                     }
+                    const wdv = loadLdsF32x4(&lds_m128_wd, p * 128 + rh * 64 + r_lds);
+                    const wmv = loadLdsF32x4(&lds_m128_wm, p * 128 + rh * 64 + r_lds);
                     inline for (0..4) |rr| {
-                        const wd = lds_m128_wd[p * 128 + rh * 64 + ty + rr * 16];
-                        const wm = lds_m128_wm[p * 128 + rh * 64 + ty + rr * 16];
                         inline for (0..4) |tt| {
-                            const xd = lds_m128_xd[p * 64 + tx + tt * 16];
-                            const xs = lds_m128_xs[p * 64 + tx + tt * 16];
                             if (kind == .q4_k or kind == .q4_0) {
-                                acc[rh][rr][tt] += (wd * xd) * @as(f32, @floatFromInt(isum[rr][tt])) - wm * xs;
+                                acc[rh][rr][tt] = @mulAdd(f32, wdv[rr] * xdv[tt], @floatFromInt(isum[rr][tt]), @mulAdd(f32, -wmv[rr], xsv[tt], acc[rh][rr][tt]));
                             } else {
-                                acc[rh][rr][tt] += (wd * xd) * @as(f32, @floatFromInt(isum[rr][tt]));
+                                acc[rh][rr][tt] = @mulAdd(f32, wdv[rr] * xdv[tt], @floatFromInt(isum[rr][tt]), acc[rh][rr][tt]);
                             }
                         }
                     }
@@ -2980,10 +2991,10 @@ inline fn mmq128Impl(
 
     inline for (0..2) |rh| {
         inline for (0..4) |rr| {
-            const r = r0 + @as(u32, rh) * 64 + ty + @as(u32, rr) * 16;
+            const r = r0 + @as(u32, rh) * 64 + ty * 4 + @as(u32, rr);
             if (r < rows) {
                 inline for (0..4) |tt| {
-                    const t = t0 + tx + @as(u32, tt) * 16;
+                    const t = t0 + tx * 4 + @as(u32, tt);
                     if (t < ntok) storeResult(out, @as(usize, t) * @as(usize, out_stride) + r, acc[rh][rr][tt], accumulate, scale);
                 }
             }

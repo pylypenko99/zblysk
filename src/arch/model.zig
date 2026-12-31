@@ -297,7 +297,11 @@ fn forwardBatchRocm(
         std.debug.assert(n_logits <= tokens.len and n_logits <= max_spec + 1);
         const start = tokens.len - n_logits;
         if (x_on_gpu and rw.all_layers_gpu and rw.has_lm_head) {
-            try rocm_ws.enqueueLmHead(c, start, n_logits);
+            if (n_logits == 1 and !s.disable_prune and rw.has_coarse_lm_head and rocm_ws.xn_q8 != null and rocm_ws.d_lm_cands != null and rocm_ws.d_lm_vals != null) {
+                try rocm_ws.enqueueLmHeadPruned(c, start, true);
+            } else {
+                try rocm_ws.enqueueLmHead(c, start, n_logits);
+            }
             try rocm_ws.downloadLogits(CpuBackend.logitsMut(&s.ws, n_logits, c.vocab));
             x_on_gpu = false;
         } else {

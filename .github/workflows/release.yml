@@ -69,6 +69,16 @@ jobs:
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dvulkan=true -Dstrip=true
           cp zig-out/bin/zblysk.exe release-assets/zblysk-windows-x86_64-avx2-vulkan.exe
 
+      - name: Build Linux AVX2 ROCm gfx1030 binary (x86_64-v3)
+        run: |
+          zig build -Doptimize=fast -Dcpu=x86_64_v3 -Drocm=true -Dstrip=true
+          cp zig-out/bin/zblysk release-assets/zblysk-linux-x86_64-avx2-rocm-gfx1030
+
+      - name: Build Windows AVX2 ROCm gfx1030 binary (x86_64-v3)
+        run: |
+          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Drocm=true -Dstrip=true
+          cp zig-out/bin/zblysk.exe release-assets/zblysk-windows-x86_64-avx2-rocm-gfx1030.exe
+
       - name: Generate SHA256 Checksums
         run: |
           cd release-assets

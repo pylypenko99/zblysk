@@ -734,7 +734,7 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
         }
     }
 
-    fn enqueueLmHeadPruned(self: *RocmWorkspace, cfg: *const Config, scatter_logits: bool) !void {
+    pub fn enqueueLmHeadPruned(self: *RocmWorkspace, cfg: *const Config, start_tok: usize, scatter_logits: bool) !void {
         const dev = self.dev;
         const on = self.weights.out_norm.?;
         const om = &(self.weights.output.?);
@@ -744,7 +744,8 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
         const cs = self.weights.output_coarse_scales.?;
         const cands = self.d_lm_cands.?;
         const vals = self.d_lm_vals.?;
-        try dev.rmsnormQ8(self.x, on, self.xn, q8, 0, @intCast(cfg.dim), 1, cfg.eps);
+        const start_off: u32 = @intCast(start_tok * cfg.dim);
+        try dev.rmsnormQ8(self.x, on, self.xn, q8, start_off, @intCast(cfg.dim), 1, cfg.eps);
         if (scatter_logits) try dev.fillNegInf(lbuf, @intCast(cfg.vocab));
         try dev.lmHeadCoarseTop2(cc, cs, q8, cands, @intCast(om.rows), @intCast(om.cols));
         try dev.lmHeadFineCands(om.typ, om.buf, q8, cands, vals, lbuf, 4096, @intCast(om.cols), cfg.final_logit_softcapping, scatter_logits);
@@ -785,7 +786,7 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                         };
                     }
                     if (cap_ok) {
-                        const lm_res = if (use_prune) self.enqueueLmHeadPruned(cfg, true) else self.enqueueLmHead(cfg, 0, 1);
+                        const lm_res = if (use_prune) self.enqueueLmHeadPruned(cfg, 0, true) else self.enqueueLmHead(cfg, 0, 1);
                         lm_res catch {
                             cap_ok = false;
                         };
@@ -796,7 +797,7 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                             slot.* = ex;
                         } else |_| {
                             for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-                            if (use_prune) try self.enqueueLmHeadPruned(cfg, true) else try self.enqueueLmHead(cfg, 0, 1);
+                            if (use_prune) try self.enqueueLmHeadPruned(cfg, 0, true) else try self.enqueueLmHead(cfg, 0, 1);
                         }
                     } else {
                         if (exec_res) |ex| {
@@ -804,17 +805,17 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                             dev.graphDestroy(&tmp);
                         } else |_| {}
                         for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-                        if (use_prune) try self.enqueueLmHeadPruned(cfg, true) else try self.enqueueLmHead(cfg, 0, 1);
+                        if (use_prune) try self.enqueueLmHeadPruned(cfg, 0, true) else try self.enqueueLmHead(cfg, 0, 1);
                     }
                 } else |_| {
                     for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-                    if (use_prune) try self.enqueueLmHeadPruned(cfg, true) else try self.enqueueLmHead(cfg, 0, 1);
+                    if (use_prune) try self.enqueueLmHeadPruned(cfg, 0, true) else try self.enqueueLmHead(cfg, 0, 1);
                 }
             }
             if (slot.*) |ex| try dev.graphLaunch(ex);
         } else {
             for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
-            if (use_prune) try self.enqueueLmHeadPruned(cfg, true) else try self.enqueueLmHead(cfg, 0, 1);
+            if (use_prune) try self.enqueueLmHeadPruned(cfg, 0, true) else try self.enqueueLmHead(cfg, 0, 1);
         }
         try self.downloadLogits(logits_dst);
     }
@@ -854,7 +855,7 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                     }
                     if (cap_ok) {
                         if (use_prune) {
-                            self.enqueueLmHeadPruned(cfg, false) catch {
+                            self.enqueueLmHeadPruned(cfg, 0, false) catch {
                                 cap_ok = false;
                             };
                             if (cap_ok) {
@@ -880,7 +881,7 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                         } else |_| {
                             for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
                             if (use_prune) {
-                                try self.enqueueLmHeadPruned(cfg, false);
+                                try self.enqueueLmHeadPruned(cfg, 0, false);
                                 try dev.argmaxF32Indirect(self.d_lm_vals.?, self.d_lm_cands.?, am_buf, out_tok_buf, 4096);
                             } else {
                                 try self.enqueueLmHead(cfg, 0, 1);
@@ -894,7 +895,7 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                         } else |_| {}
                         for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
                         if (use_prune) {
-                            try self.enqueueLmHeadPruned(cfg, false);
+                            try self.enqueueLmHeadPruned(cfg, 0, false);
                             try dev.argmaxF32Indirect(self.d_lm_vals.?, self.d_lm_cands.?, am_buf, out_tok_buf, 4096);
                         } else {
                             try self.enqueueLmHead(cfg, 0, 1);
@@ -904,7 +905,7 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
                 } else |_| {
                     for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
                     if (use_prune) {
-                        try self.enqueueLmHeadPruned(cfg, false);
+                        try self.enqueueLmHeadPruned(cfg, 0, false);
                         try dev.argmaxF32Indirect(self.d_lm_vals.?, self.d_lm_cands.?, am_buf, out_tok_buf, 4096);
                     } else {
                         try self.enqueueLmHead(cfg, 0, 1);
@@ -916,7 +917,7 @@ pub const RocmWorkspace = if (!enabled) struct {} else struct {
         } else {
             for (0..self.weights.layers.len) |il| try self.recordLayer(cfg, il, 1, pos0, false, false);
             if (use_prune) {
-                try self.enqueueLmHeadPruned(cfg, false);
+                try self.enqueueLmHeadPruned(cfg, 0, false);
                 try dev.argmaxF32Indirect(self.d_lm_vals.?, self.d_lm_cands.?, am_buf, out_tok_buf, 4096);
             } else {
                 try self.enqueueLmHead(cfg, 0, 1);
