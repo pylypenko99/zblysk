@@ -135,6 +135,21 @@
 
 ---
 
+## Етап 12: Pure-Zig AMD ROCm / HIP RDNA2 (`gfx1030`) GPU бекенд (Waves 1–4, `v0.4.1`)
+* **Статус:** ✅ Реалізовано
+* **Архітектура:** 114 pure-Zig Wave32 AMDGPU HSACO-ядер (`amdgcn-amdhsa-none`, `-mcpu=gfx1030`, `spills_or_private = 0`, `2.48 MB`), динамічне завантаження `amdhip64`, нуль ROCm SDK, `link_libc = false` на Windows.
+* **Реалізовані хвилі (Waves 1–4):**
+  - **Wave 1 (`5c02d02`):** full-wave GQA `attn_prefill_f16`, аліасинг scratch VRAM у `RocmWorkspace`, двоетапний GPU `argmax` (4-байтовий D2H на greedy decode).
+  - **Wave 2 (`4d4ba8d`):** GQA-grouped Split-KV decode (`g2_d256`, `g4_d128`), широкі `128×64` `mmq128_*` (`0` spills), злиті decode-ядра (`qkv_norm_rope_kv_store{_pos}`, `post_norm_add_rmsnorm_q8`, `mmvq_gate_up_act_q8_*`).
+  - **Wave 3 (`9a933aa`):** двоетапний GPU 2-bit coarse-to-fine `lm_head` pruning (4096 кандидатів, 0 LDS/атоміків), квантований GPU `Q8_0` KV-кеш (`--cache q8_0`), мультитокенові HIP Graph verify (`nt = 2..9`), фікс гонки `scratch_q8` (`xn_q8`/`hb_q8`).
+  - **Wave 4 (`198eaf0`):** коалесцентні завантаження + padded `align(16)` LDS (`68`/`132`), векторні `ds_read_b128` (`loadLdsU32x4`/`loadLdsF32x4`), нативні `loadU32A2`/`loadU32x2A2`, 2D L2 swizzling (`grp_m = 8`), `@mulAdd`, pruned single-logit prompt prefill.
+* **Верифіковані результати на AMD Radeon RX 6800 XT (`gfx1030`):**
+  - **Gemma 3 4B (`ma.gguf`):** `pp256 = 2952.79`, **`pp512 = 3220.18`** (1.10× `llama.cpp` ROCm), `pp1024 = 2873.91` (`q8_0`: `2620.13`), **`tg64@256 = 152.46`** (1.37×), **`tg128@512 = 150.88`** (1.49×), `tg128@1024 = 147.54` (`q8_0`: `146.01`).
+  - **Gemma 3 12B Q6_K (`Q6_K.gguf`):** `pp256 = 857.22` (2.62×), **`pp512 = 861.16`** (3.33×, `q8_0 c4096`: `816.04`), **`tg64@256 = 44.35`** (7.99×, ~90% реальної стелі GDDR6 `~450 GB/s`), `tg128@512 = 43.97` (`q8_0 c4096`: `43.72`).
+  - **Детермінізм:** 3/3 живі GPU-тести (`#1–#13`), 6/6 байт-в-байт однакові greedy-прогони (`UK`/`EN`, `pruned`/`--no-prune`/`q8_0`).
+
+---
+
 ## Майбутні наукові горизонти
 
 1. **AVX-512 розширені матричні ядра (16-рядкові ZMM):**
@@ -143,3 +158,16 @@
    - Батч-верифікація всіх паралельних гілок дерева гіпотез одночасно за один прохід forward.
 3. **Інтеграція TheRock (`ROCm/TheRock`):**
    - Окрема задача на майбутнє: підтримка легковагового дистрибутиву [TheRock](https://github.com/ROCm/TheRock) (Windows/Linux), автовиявлення бібліотек TheRock (`amdhip64_7.dll` / `rocm-sdk`), опційний динамічний `rocBLAS`/`hipBLASLt` для великих prefill GEMM та розширена підтримка архітектур RDNA2/RDNA3/RDNA4.
+4. **ROCm Waves 5–7 — Наближення до фізичної стелі заліза (`gfx1030`+):**
+   - **Wave 5 (Decode → `4B: ~175–185 tok/s`, `12B: ~47.5–49 tok/s` / ~95% реальної стелі GDDR6 `450 GB/s`):**
+     - **#15** GPU-resident embedding + in-graph `d_tok`/`d_pos` (0 H2D-копій у циклі генерації, tied `token_embd`/`lm_head` +0 МБ VRAM; очікувано +3–6% на 4B).
+     - **#16** Fused `mmvq_qkv_n1` (1 запуск замість 3 для `wq`/`wk`/`wv`, повне завантаження 72 CU; +4–7% на 4B, +2–3% на 12B).
+     - **#17** Fused `post_ffn_norm + residual + next_attn_norm_q8` між шарами (−33 запуски на 4B, −47 на 12B; +2–4% на 4B, +1–2% на 12B).
+     - **#18** `mmvq` 2-рядки-на-хвилю + 128-бітні завантаження (`loadU32x4A4`/`loadU32x2A2`) для `Q4_K`/`Q6_K` (+3–6% на 12B, +2–4% на 4B).
+   - **Wave 6 (Prefill → `4B pp512: ~3700–4000 tok/s`, `12B pp512: ~1100–1250 tok/s`):**
+     - **#19** Dequant-to-FP16 + чистий `128×64` FP16 `fdot2` GEMM для `Q6_K` при `ntok >= 256` (з перевіркою запасу VRAM `> mat_f16 + 512 MiB`; +25–40% на 12B `pp512`, +12–18% на 4B `pp512`).
+     - **#20** Легкий register prefetch у `mmq128_q4_k` (без LDS double-buffering, `<= 128 VGPR`, `spills = 0`; +8–12% на `Q4_K` prefill).
+     - **#21** Flash-Prefill `attn_prefill_q8_d256/d128` для `--cache q8_0` (вирівняти `q8_0` prefill до рівня F16 на довгих контекстах `1K–8K`).
+   - **Wave 7 (Speculative decoding і масштабування, `v0.5.0`):**
+     - **#22** Pruned `lm_head` + GPU `argmax` для multi-token spec verify (`nt = 2..9`, ціль `200–250+ tok/s` на шаблонному тексті/коді з `--draft 4`).
+     - **#23** TheRock (`ROCm/TheRock`) + Multi-Arch HSACO (`gfx1030`, `gfx1100`, `gfx1201`).
